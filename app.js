@@ -214,13 +214,14 @@ function parsePlanning(src) {
   }
   const out = items.map(a => {
     const h = a.head.join(" ").replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
-    const pq = h.length && /^[A-ZÀ-Ý][A-ZÀ-Ý'-]+$/.test(h[h.length - 1]) ? h.pop() : "";
+    let code = "", pq = "";
+    if (h.length > 1 && /^[A-Z]{1,4}$/.test(h[0])) { code = h.slice(0, 2).join(" "); pq = h.slice(2).join(" "); } else pq = h.join(" ");
     let adr = a.adresse.join(" ").replace(/\s+/g, " ").trim(), lat = null, lon = null;
-    const g = adr.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/);
+    const g = adr.match(/(-?\d{1,2}\.\d{3,})\s*[,;]\s*(-?\d{1,3}\.\d{3,})/);
     if (g) { lat = +g[1]; lon = +g[2]; adr = adr.replace(g[0], "").replace(/\s+/g, " ").trim(); }
     const rv = a.rdv.join(" ").match(/(\d{1,2})\s*[h:]\s*(\d{2})?/i);
     const ph = (a.tel || a.client.join(" ")).match(/\+?\d[\d .-]{8,}\d/);
-    return { num: a.num, ref: a.ref, code: h.join(" "), suivi: pq, rdv: rv ? `${pad(rv[1])}:${rv[2] || "00"}` : a.rdv.join(" "), adresse: adr, lat, lon,
+    return { num: a.num, ref: a.ref, code, suivi: pq, rdv: rv ? `${pad(rv[1])}:${rv[2] || "00"}` : a.rdv.join(" "), adresse: adr, lat, lon,
       client: ph ? ph[0].replace(/[ .-]/g, "") : a.client.join(" "), commentaire: a.commentaire.join(" "), dossierUrl: a.dossierUrl };
   });
   return { date, depart: depart.join(" ").trim(), items: out };
