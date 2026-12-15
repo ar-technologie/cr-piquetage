@@ -54,7 +54,16 @@ const put = (st, v, k) => tx(st, "readwrite", s => s.put(v, k));
 const get = (st, k) => tx(st, "readonly", s => s.get(k));
 const del = (st, k) => tx(st, "readwrite", s => s.delete(k));
 const all = st => tx(st, "readonly", s => s.getAll());
-const photosOf = crId => tx("photos", "readonly", s => s.index("crId").getAll(crId));
+const hydrate = p => { if (p && p.data && !p.blob) p.blob = new Blob([p.data], { type: p.type || "image/jpeg" }); return p; };
+const photosOf = async crId => (await tx("photos", "readonly", s => s.index("crId").getAll(crId))).map(hydrate);
+const getPhoto = async id => hydrate(await get("photos", id));
+// iPhone : un Blob gardé dans IndexedDB peut devenir illisible ; on stocke les octets (ArrayBuffer).
+async function savePhoto(p) {
+  const q = { ...p };
+  if (q.blob) { if (!q.data) { q.data = await q.blob.arrayBuffer(); q.type = q.blob.type || "image/jpeg"; } delete q.blob; }
+  return put("photos", q);
+}
+const withTimeout = (pr, ms, msg) => Promise.race([pr, new Promise((_, j) => setTimeout(() => j(new Error(msg)), ms))]);
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
 /* ---------- authentification Microsoft 365 ---------- */
@@ -77,7 +86,7 @@ async function initAuth() {
 const login = () => pca && pca.loginRedirect({ scopes: SCOPES, prompt: "select_account" });
 async function token() {
   if (!pca || !account) throw new Error("Non connecté à Microsoft 365");
-  try { return (await pca.acquireTokenSilent({ scopes: SCOPES, account })).accessToken; }
+  try { return (await withTimeout(pca.acquireTokenSilent({ scopes: SCOPES, account }), 30000, "Connexion Microsoft trop longue : vérifiez le réseau, ou déconnectez-vous puis reconnectez-vous")).accessToken; }
   catch (e) {
     if (e instanceof msal.InteractionRequiredAuthError) { await pca.acquireTokenRedirect({ scopes: SCOPES, account }); }
     throw e;
@@ -90,10 +99,11 @@ const G = "https://graph.microsoft.com/v1.0";
 const encPath = p => p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
 async function graph(path, opt = {}, tries = 4) {
   const t = await token();
+  const ac = new AbortController(), to = setTimeout(() => ac.abort(), opt.body instanceof Blob ? 180000 : 45000);
   const r = await fetch(path.startsWith("http") ? path : G + path, {
-    ...opt, headers: { Authorization: "Bearer " + t, ...(opt.json ? { "Content-Type": "application/json" } : {}), ...(opt.headers || {}) },
+    ...opt, signal: ac.signal, headers: { Authorization: "Bearer " + t, ...(opt.json ? { "Content-Type": "application/json" } : {}), ...(opt.headers || {}) },
     body: opt.json ? JSON.stringify(opt.json) : opt.body
-  });
+  }).catch(e => { throw new Error(e.name === "AbortError" ? "SharePoint ne répond pas (réseau trop lent ?)" : "Réseau : " + e.message); }).finally(() => clearTimeout(to));
   if ((r.status === 429 || r.status >= 500) && tries > 1) { await sleep((+r.headers.get("Retry-After") || 2) * 1000); return graph(path, opt, tries - 1); }
   if (opt.allow404 && r.status === 404) return null;
   if (!r.ok) { let m = r.status + ""; try { m = (await r.json()).error.message; } catch {} throw new Error("SharePoint : " + m); }
@@ -434,7 +444,7 @@ async function capture() {
   if (!P) toast("Attention : photo sans position GPS", 3500);
 }
 async function keep(done) {
-  if (!pending) return; pending.note = $("#r-note").value.trim(); await put("photos", pending); await saveCur();
+  if (!pending) return; pending.note = $("#r-note").value.trim(); await savePhoto(pending); await saveCur();
   shotsThisSession++; $("#cam-n").textContent = shotsThisSession; URL.revokeObjectURL($("#preview").src); pending = null;
   if (done) return closeCam();
   $("#preview").hidden = true; $("#review").classList.remove("on"); $("#cam-bot").style.display = "";
@@ -512,7 +522,7 @@ async function importFiles(files) {
       const blob = dataURLtoBlob(out);
       const t = document.createElement("canvas"), tk = 480 / Math.max(w, h); t.width = Math.round(w * tk); t.height = Math.round(h * tk); t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
       const thumb = t.toDataURL("image/jpeg", .7); c.width = c.height = 0; t.width = t.height = 0; if (bmp.close) bmp.close();
-      await put("photos", { id: uid(), crId: cur.id, blob, thumb, takenAt: isoLocal(taken), lat: gps ? gps.lat : null, lon: gps ? gps.lon : null, acc: gps ? gps.acc : null, alt: gps && gps.alt != null ? gps.alt : null, w, h, note: "", source: "galerie", gpsSource: gps ? gps.src : null, dateSource: ex.date ? "exif" : "fichier", importedAt: isoLocal(new Date()) });
+      await savePhoto({ id: uid(), crId: cur.id, blob, thumb, takenAt: isoLocal(taken), lat: gps ? gps.lat : null, lon: gps ? gps.lon : null, acc: gps ? gps.acc : null, alt: gps && gps.alt != null ? gps.alt : null, w, h, note: "", source: "galerie", gpsSource: gps ? gps.src : null, dateSource: ex.date ? "exif" : "fichier", importedAt: isoLocal(new Date()) });
       n++;
     } catch (e) { console.warn("import", e); errs.push(`${f.name || "photo"} : ${e && e.message || e}`); }
   }
@@ -539,7 +549,7 @@ async function buildPDF(cr, ps) {
   for (let i = 0; i < ps.length; i++) {
     const p = ps[i];
     if (i % 2 === 0) { doc.addPage(); head(); }
-    const url = await new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(p.blob); });
+    const url = await withTimeout(new Promise((r, j) => { const f = new FileReader(); f.onload = () => r(f.result); f.onerror = () => j(new Error(`Photo ${i + 1} illisible : supprimez-la et ajoutez-la de nouveau`)); f.readAsDataURL(p.blob); }), 20000, `Photo ${i + 1} illisible : supprimez-la et ajoutez-la de nouveau`);
     const img = await loadImg(url); const cv = document.createElement("canvas"), k = Math.min(1, 1400 / Math.max(img.width, img.height));
     cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k); cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
     const bw = W - 2 * M, bh = 100, r = Math.min(bw / cv.width, bh / cv.height), iw = cv.width * r, ih = cv.height * r;
@@ -618,28 +628,30 @@ async function resolveDossier(cr, create = true) {
 async function sendCR(cr, prog) {
   const ps = (await photosOf(cr.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
   const ref = safeName(cr.dossier.name.split("·")[0]), d0 = new Date(cr.createdAt), base = `${ref}_${stamp(d0)}`;
-  const steps = ps.length + 2; let done = 0; const step = () => prog && prog(++done / steps);
-  const pdf = await buildPDF(cr, ps);
-  if (DEMO()) {
+  const steps = ps.length + 3; let done = 0; const say = t => prog && prog(done / steps, t); const step = t => { done++; say(t); };
+  if (DEMO()) { const pdf = await buildPDF(cr, ps);
     for (const p of ps) { await sleep(250); step(); }
     cr.lastPdf = pdf; step(); step();
     cr.status = "envoye"; cr.sentAt = Date.now(); cr.remote = { demo: true }; await put("crs", cr); return pdf;
   }
   if (!cr.remote) {
+    say("Recherche du dossier dans SharePoint…");
     await resolveDossier(cr); const D = cr.dossier.driveId || await drive();
     const sub = await childFolder(cr.dossier.id, CFG.crSubfolder, "fail", D);
     const f = await childFolder(sub.id, `${d0.getFullYear()}-${pad(d0.getMonth() + 1)}-${pad(d0.getDate())} ${pad(d0.getHours())}h${pad(d0.getMinutes())} - ${safeName(cr.author)}`, "rename", D);
     cr.remote = { id: f.id, webUrl: f.webUrl, driveId: D }; await put("crs", cr);
   }
   for (let i = 0; i < ps.length; i++) {
-    const p = ps[i];
+    const p = ps[i]; say(`Envoi de la photo ${i + 1} sur ${ps.length}…`);
     if (!cr.uploaded[p.id]) { const r = await uploadFile(cr.remote.id, `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, p.blob, null, cr.remote.driveId); cr.uploaded[p.id] = r && r.id; await put("crs", cr); }
     step();
   }
+  say("Création du PDF…");
+  const pdf = await buildPDF(cr, ps); step("Envoi du PDF…");
   const data = { dossier: cr.dossier.name, intervention: cr.itv, piqueteur: cr.author, debut: cr.createdAt, envoi: isoLocal(new Date()), commentaire: cr.comment, contact_client: cr.contact,
     photos: ps.map((p, i) => ({ numero: i + 1, fichier: `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, horodatage: p.takenAt, latitude: p.lat, longitude: p.lon, precision_m: p.acc, altitude_m: p.alt, note: p.note, source: p.source || "appli", source_gps: p.gpsSource || (p.lat != null ? "appli" : null), source_date: p.dateSource || "appli" })) };
-  await uploadFile(cr.remote.id, `CR_${base}.json`, new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }), null, cr.remote.driveId); step();
-  await uploadFile(cr.remote.id, `CR_${base}.pdf`, pdf, null, cr.remote.driveId); step();
+  await uploadFile(cr.remote.id, `CR_${base}.json`, new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }), null, cr.remote.driveId);
+  await uploadFile(cr.remote.id, `CR_${base}.pdf`, pdf, null, cr.remote.driveId); step("Terminé");
   cr.status = "envoye"; cr.sentAt = Date.now(); cr.error = null; await put("crs", cr);
   return pdf;
 }
@@ -652,10 +664,10 @@ async function sendFlow() {
 async function doSend() {
   if (!navigator.onLine && !DEMO()) { cur.status = "a_envoyer"; await put("crs", cur); toast("Pas de réseau : le CR partira automatiquement dès le retour du réseau.", 4000); return showCR(); }
   if (!account && !DEMO()) { cur.status = "a_envoyer"; await put("crs", cur); return login(); }
-  dialog(`<h3>Envoi en cours…</h3><p class="mut">Gardez l'appli ouverte.</p><div class="prog"><i id="pg"></i></div>`);
+  dialog(`<h3>Envoi en cours…</h3><p class="mut">Gardez l'appli ouverte.</p><div class="prog"><i id="pg"></i></div><p id="pg-t" class="mut" style="margin-top:8px">Préparation…</p>`);
   sending = true;
   try {
-    const pdf = await sendCR(cur, f => { const g = $("#pg"); if (g) g.style.width = Math.round(f * 100) + "%"; });
+    const pdf = await sendCR(cur, (f, t) => { const g = $("#pg"); if (g) g.style.width = Math.max(4, Math.round(f * 100)) + "%"; if (t && $("#pg-t")) $("#pg-t").textContent = t; });
     const u = URL.createObjectURL(pdf);
     dialog(`<h3>CR envoyé ✓</h3><p>${DEMO() ? "Mode démo : rien n'a été envoyé à SharePoint, mais le PDF est généré." : `Photos, PDF et données sont dans <b>${esc(cur.dossier.name)} / ${esc(CFG.crSubfolder)}</b>.`}</p><div class="acts"><a class="btn red" href="${u}" download="CR_${esc(safeName(cur.dossier.name))}.pdf" target="_blank">Voir le PDF</a>${cur.remote && cur.remote.webUrl ? `<a class="btn ghost" href="${esc(cur.remote.webUrl)}" target="_blank" rel="noopener">Ouvrir dans SharePoint</a>` : ""}<button class="btn ghost" data-close>Fermer</button></div>`);
   } catch (e) {
@@ -695,7 +707,7 @@ const FIELDS = [["tenantId", "ID du locataire (tenant)"], ["clientId", "ID d'app
 async function showSettings() {
   view("v-set");
   $("#set-form").innerHTML = FIELDS.map(([k, l]) => `<label for="s-${k}">${l}</label><input id="s-${k}" value="${esc(CFG[k])}" autocomplete="off" autocapitalize="off" spellcheck="false">`).join("");
-  const ps = await all("photos"), sz = ps.reduce((s, p) => s + (p.blob ? p.blob.size : 0), 0);
+  const ps = await all("photos"), sz = ps.reduce((s, p) => s + (p.data ? p.data.byteLength : p.blob ? p.blob.size : 0), 0);
   $("#storage").textContent = `${ps.length} photo(s) sur le téléphone, ${(sz / 1048576).toFixed(1)} Mo.`;
   $("#set-msg").textContent = DEMO() ? "Mode démo actif (ID d'application vide)." : "";
 }
@@ -744,13 +756,13 @@ $("#photos").addEventListener("click", async e => {
   if (e.target.closest("#b-shot")) return openCam();
   if (e.target.closest("#b-gal")) return $("#gal-in").click();
   const card = e.target.closest("[data-p]"); if (!card) return;
-  if (e.target.hasAttribute("data-zoom")) { const p = await get("photos", card.dataset.p); $("#zoom-img").src = URL.createObjectURL(p.blob); $("#zoom").classList.add("on"); }
+  if (e.target.hasAttribute("data-zoom")) { const p = await getPhoto(card.dataset.p); $("#zoom-img").src = URL.createObjectURL(p.blob); $("#zoom").classList.add("on"); }
   if (e.target.hasAttribute("data-del")) dialog(`<h3>Supprimer cette photo ?</h3><div class="acts"><button class="btn red" data-act="yes">Supprimer</button><button class="btn ghost" data-close>Annuler</button></div>`, async a => { if (a === "yes") { await del("photos", card.dataset.p); saveCur(); renderPhotos(); } });
 });
 let noteT = {};
 $("#photos").addEventListener("input", e => {
   if (!e.target.hasAttribute("data-note")) return; const id = e.target.closest("[data-p]").dataset.p, v = e.target.value;
-  clearTimeout(noteT[id]); noteT[id] = setTimeout(async () => { const p = await get("photos", id); if (p) { p.note = v; await put("photos", p); saveCur(); } }, 400);
+  clearTimeout(noteT[id]); noteT[id] = setTimeout(async () => { const p = await getPhoto(id); if (p) { p.note = v; await savePhoto(p); saveCur(); } }, 400);
 });
 $("#zoom").onclick = () => { URL.revokeObjectURL($("#zoom-img").src); $("#zoom").classList.remove("on"); };
 $("#b-shot2").onclick = openCam;
