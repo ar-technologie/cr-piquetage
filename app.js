@@ -1,0 +1,719 @@
+/* CR Piquetage — application terrain
+   Dossiers SharePoint · CR multi-photos · GPS + horodatage incrustés · hors ligne · envoi Graph + PDF */
+(() => {
+"use strict";
+
+/* ---------- utilitaires ---------- */
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pad = n => String(n).padStart(2, "0");
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const fmtDate = d => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+const fmtTime = d => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+const fmtDT = d => `${fmtDate(d)} ${fmtTime(d)}`;
+const stamp = d => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+const tzOff = d => { const o = -d.getTimezoneOffset(), s = o >= 0 ? "+" : "-", a = Math.abs(o); return `${s}${pad(Math.floor(a / 60))}:${pad(a % 60)}`; };
+const isoLocal = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${fmtTime(d)}${tzOff(d)}`;
+const ascii = s => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\x20-\x7e]/g, "");
+const safeName = s => String(s ?? "").replace(/[\\/:*?"<>|#%]/g, "-").replace(/\s+/g, " ").trim().slice(0, 80) || "dossier";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let toastT;
+function toast(msg, ms = 2600) { const t = $("#toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(toastT); toastT = setTimeout(() => t.style.display = "none", ms); }
+
+/* ---------- configuration ---------- */
+const BASE = Object.assign({}, window.CR_CONFIG || {});
+let CFG = Object.assign({}, BASE);
+try { Object.assign(CFG, JSON.parse(localStorage.getItem("crp.cfg") || "{}")); } catch {}
+const DEMO = () => !CFG.clientId;
+
+/* ---------- stockage local (IndexedDB) ---------- */
+let dbp;
+function db() {
+  if (dbp) return dbp;
+  dbp = new Promise((res, rej) => {
+    const r = indexedDB.open("cr-piquetage", 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore("crs", { keyPath: "id" });
+      const p = d.createObjectStore("photos", { keyPath: "id" }); p.createIndex("crId", "crId");
+      d.createObjectStore("kv");
+    };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  return dbp;
+}
+async function tx(store, mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction(store, mode), s = t.objectStore(store); let out;
+    const r = fn(s); if (r) r.onsuccess = () => out = r.result;
+    t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
+}
+const put = (st, v, k) => tx(st, "readwrite", s => s.put(v, k));
+const get = (st, k) => tx(st, "readonly", s => s.get(k));
+const del = (st, k) => tx(st, "readwrite", s => s.delete(k));
+const all = st => tx(st, "readonly", s => s.getAll());
+const photosOf = crId => tx("photos", "readonly", s => s.index("crId").getAll(crId));
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+/* ---------- authentification Microsoft 365 ---------- */
+const SCOPES = ["User.Read", "Mail.Read", "Files.ReadWrite.All", "Sites.ReadWrite.All"];
+let pca = null, account = null;
+async function initAuth() {
+  if (DEMO()) { account = { name: "Piqueteur (démo)", username: "demo" }; return; }
+  if (!window.msal) { toast("Bibliothèque de connexion absente"); return; }
+  pca = new msal.PublicClientApplication({
+    auth: { clientId: CFG.clientId, authority: `https://login.microsoftonline.com/${CFG.tenantId || "organizations"}`, redirectUri: location.origin + location.pathname },
+    cache: { cacheLocation: "localStorage", storeAuthStateInCookie: true }
+  });
+  try {
+    const r = await pca.handleRedirectPromise();
+    if (r && r.account) pca.setActiveAccount(r.account);
+  } catch (e) { console.warn(e); toast("Connexion : " + (e.errorMessage || e.message)); }
+  account = pca.getActiveAccount() || pca.getAllAccounts()[0] || null;
+  if (account) pca.setActiveAccount(account);
+}
+const login = () => pca && pca.loginRedirect({ scopes: SCOPES, prompt: "select_account" });
+async function token() {
+  if (!pca || !account) throw new Error("Non connecté à Microsoft 365");
+  try { return (await pca.acquireTokenSilent({ scopes: SCOPES, account })).accessToken; }
+  catch (e) {
+    if (e instanceof msal.InteractionRequiredAuthError) { await pca.acquireTokenRedirect({ scopes: SCOPES, account }); }
+    throw e;
+  }
+}
+const author = () => (account && (account.name || account.username)) || "Piqueteur";
+
+/* ---------- Microsoft Graph ---------- */
+const G = "https://graph.microsoft.com/v1.0";
+const encPath = p => p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+async function graph(path, opt = {}, tries = 4) {
+  const t = await token();
+  const r = await fetch(path.startsWith("http") ? path : G + path, {
+    ...opt, headers: { Authorization: "Bearer " + t, ...(opt.json ? { "Content-Type": "application/json" } : {}), ...(opt.headers || {}) },
+    body: opt.json ? JSON.stringify(opt.json) : opt.body
+  });
+  if ((r.status === 429 || r.status >= 500) && tries > 1) { await sleep((+r.headers.get("Retry-After") || 2) * 1000); return graph(path, opt, tries - 1); }
+  if (opt.allow404 && r.status === 404) return null;
+  if (!r.ok) { let m = r.status + ""; try { m = (await r.json()).error.message; } catch {} throw new Error("SharePoint : " + m); }
+  return r.status === 204 ? null : r.json();
+}
+let driveId = null;
+async function drive() {
+  if (driveId) return driveId;
+  const cached = await get("kv", "drive").catch(() => null);
+  const key = `${CFG.spHost}|${CFG.sitePath}|${CFG.library}`;
+  if (cached && cached.key === key) return driveId = cached.id;
+  const site = await graph(`/sites/${CFG.spHost}:${CFG.sitePath.startsWith("/") ? "" : "/"}${CFG.sitePath}`);
+  const ds = await graph(`/sites/${site.id}/drives?$select=id,name,webUrl`);
+  const d = ds.value.find(x => x.name.toLowerCase() === CFG.library.toLowerCase()) || ds.value.find(x => /documents/i.test(x.name));
+  if (!d) throw new Error(`Bibliothèque « ${CFG.library} » introuvable sur le site`);
+  await put("kv", { key, id: d.id }, "drive");
+  return driveId = d.id;
+}
+async function listDossiers() {
+  const d = await drive(); let url = `/drives/${d}/root:/${encPath(CFG.rootFolder)}:/children?$select=id,name,folder,lastModifiedDateTime,webUrl&$top=999`, out = [];
+  while (url) { const r = await graph(url); out.push(...r.value.filter(x => x.folder)); url = r["@odata.nextLink"]; }
+  return out.map(x => ({ id: x.id, name: x.name, modified: x.lastModifiedDateTime, webUrl: x.webUrl }));
+}
+async function childFolder(parentId, name, conflict = "fail", d) {
+  d = d || await drive();
+  if (conflict === "fail") { const ex = await graph(`/drives/${d}/items/${parentId}:/${encodeURIComponent(name)}`, { allow404: true }); if (ex) return ex; }
+  return graph(`/drives/${d}/items/${parentId}/children`, { method: "POST", json: { name, folder: {}, "@microsoft.graph.conflictBehavior": conflict } });
+}
+async function uploadFile(folderId, name, blob, onPart, d) {
+  d = d || await drive();
+  if (blob.size < 3.5 * 1024 * 1024) return graph(`/drives/${d}/items/${folderId}:/${encodeURIComponent(name)}:/content`, { method: "PUT", body: blob, headers: { "Content-Type": blob.type || "application/octet-stream" } });
+  const s = await graph(`/drives/${d}/items/${folderId}:/${encodeURIComponent(name)}:/createUploadSession`, { method: "POST", json: { item: { "@microsoft.graph.conflictBehavior": "rename" } } });
+  const CH = 320 * 1024 * 10; let res;
+  for (let i = 0; i < blob.size; i += CH) {
+    const part = blob.slice(i, Math.min(i + CH, blob.size));
+    const r = await fetch(s.uploadUrl, { method: "PUT", body: part, headers: { "Content-Range": `bytes ${i}-${i + part.size - 1}/${blob.size}` } });
+    if (!r.ok) throw new Error("Envoi interrompu (" + r.status + ")");
+    if (r.status === 200 || r.status === 201) res = await r.json();
+    onPart && onPart((i + part.size) / blob.size);
+  }
+  return res;
+}
+
+/* ---------- dossiers ---------- */
+const DEMO_DOSSIERS = ["FI-2026-0412 · Lyon 8e · Rue Laënnec", "FI-2026-0418 · Villeurbanne · Cours Émile Zola", "FI-2026-0431 · Bron · Av. Franklin Roosevelt", "FI-2026-0437 · Vénissieux · Rue Paul Bert", "FI-2026-0440 · Caluire · Chemin de Wette-Faval"]
+  .map((n, i) => ({ id: "demo" + i, name: n, modified: new Date(Date.now() - i * 864e5).toISOString() }));
+let dossiers = [];
+async function loadDossiers(force) {
+  const c = await get("kv", "dossiers").catch(() => null);
+  if (c) { dossiers = c.list; renderDossiers(); }
+  if (DEMO()) { dossiers = DEMO_DOSSIERS; renderDossiers(); return; }
+  if (!account || !navigator.onLine) return;
+  if (!force && c && Date.now() - c.at < 5 * 60e3) return;
+  try { dossiers = await listDossiers(); await put("kv", { at: Date.now(), list: dossiers }, "dossiers"); renderDossiers(); }
+  catch (e) { toast(e.message, 5000); }
+}
+function renderDossiers() {
+  const q = ascii($("#q").value).toLowerCase().trim();
+  const list = dossiers.filter(d => !q || ascii(d.name).toLowerCase().includes(q)).sort((a, b) => (b.modified || "").localeCompare(a.modified || ""));
+  $("#dossiers").innerHTML = list.length ? list.slice(0, 200).map(d => `<li data-d="${esc(d.id)}"><span class="n">${esc(d.name)}</span><span class="d">${d.modified ? esc(fmtDate(new Date(d.modified))) : ""}</span></li>`).join("")
+    : `<li class="empty">${dossiers.length ? "Aucun dossier ne correspond." : (account ? "Aucun dossier chargé. Actualisez avec du réseau." : "Connectez-vous pour voir les dossiers.")}</li>`;
+}
+
+
+/* ---------- planning des interventions (mail « PLANNING DES INTERVENTIONS » envoyé la veille) ---------- */
+const MOIS = { janvier: 0, fevrier: 1, mars: 2, avril: 3, mai: 4, juin: 5, juillet: 6, aout: 7, septembre: 8, octobre: 9, novembre: 10, decembre: 11 };
+const LABELS = { rdv: ["rendez-vous", "rendez vous", "rdv"], adresse: ["adresse"], client: ["client", "tel client", "telephone"], commentaire: ["commentaire", "commentaires"], dossier: ["dossier"], depart: ["depart"] };
+const REF = /^([A-Z]{2,5}\d{5,})\b/;
+function tokens(src, html) {
+  const out = [];
+  if (html) {
+    const doc = new DOMParser().parseFromString(src, "text/html");
+    doc.querySelectorAll("script,style,head,title").forEach(n => n.remove());
+    const walk = n => {
+      if (n.nodeType === 3) { const t = n.textContent.replace(/\s+/g, " ").trim(); if (t) out.push({ t }); return; }
+      if (n.nodeType !== 1) return;
+      if (n.tagName === "A" && n.getAttribute("href")) { out.push({ t: n.textContent.replace(/\s+/g, " ").trim(), href: n.getAttribute("href") }); return; }
+      n.childNodes.forEach(walk);
+    };
+    if (doc.body) walk(doc.body);
+  } else src.split(/\r?\n|\t/).forEach(l => {
+    l = l.replace(/\s+/g, " ").trim(); if (!l) return;
+    const u = l.match(/<?(https?:\/\/[^\s>]+)>?/); out.push(u ? { t: l.replace(u[0], "").trim(), href: u[1] } : { t: l });
+  });
+  return out;
+}
+function label(t, html) {
+  const a = ascii(t).toLowerCase().trim();
+  for (const [k, ws] of Object.entries(LABELS)) for (const w of ws) {
+    if (a === w || a === w + ":" || a === w + " :") return { k, rest: "" };
+    if (!html && (a.startsWith(w + " ") || a.startsWith(w + ":"))) return { k, rest: t.trim().slice(w.length).replace(/^[\s:]+/, "") };
+  }
+  return null;
+}
+function parsePlanning(src) {
+  const html = /<(table|div|td|p|br|span|a)\b/i.test(src), tk = tokens(src, html);
+  const full = ascii(tk.map(x => x.t).join(" ")).toLowerCase();
+  const m = full.match(/(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+(\d{1,2})(?:er)?\s+([a-z]+)\s+(\d{4})/);
+  const date = m && MOIS[m[2]] != null ? `${m[3]}-${pad(MOIS[m[2]] + 1)}-${pad(m[1])}` : null;
+  const items = []; let it = null, key = null, depart = [];
+  for (let i = 0; i < tk.length; i++) {
+    const x = tk[i], t = x.t, r = !x.href && t.match(REF);
+    if (/^total\b/i.test(t)) { key = null; continue; }
+    if (/^\d{1,2}$/.test(t) && tk[i + 1] && REF.test(tk[i + 1].t)) continue;
+    if (r) {
+      const prev = tk[i - 1] && tk[i - 1].t;
+      it = { ref: r[1], num: /^\d{1,2}$/.test(prev) ? +prev : items.length + 1, head: [t.slice(r[1].length).trim()], rdv: [], adresse: [], client: [], commentaire: [], dossierUrl: null, tel: null };
+      items.push(it); key = "head"; continue;
+    }
+    const l = label(t, html);
+    if (l) { key = l.k; if (l.rest) x.t = l.rest; else { if (!x.href) continue; } }
+    if (!key) continue;
+    if (key === "depart") { depart.push(x.t); continue; }
+    if (!it) continue;
+    if (key === "dossier") { if (x.href && !it.dossierUrl) it.dossierUrl = x.href; continue; }
+    if (key === "client" && x.href && /^tel:/i.test(x.href)) it.tel = x.href.slice(4);
+    if (x.t) it[key].push(x.t);
+  }
+  const out = items.map(a => {
+    const h = a.head.join(" ").replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+    const pq = h.length && /^[A-ZÀ-Ý][A-ZÀ-Ý'-]+$/.test(h[h.length - 1]) ? h.pop() : "";
+    let adr = a.adresse.join(" ").replace(/\s+/g, " ").trim(), lat = null, lon = null;
+    const g = adr.match(/(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})/);
+    if (g) { lat = +g[1]; lon = +g[2]; adr = adr.replace(g[0], "").replace(/\s+/g, " ").trim(); }
+    const rv = a.rdv.join(" ").match(/(\d{1,2})\s*[h:]\s*(\d{2})?/i);
+    const ph = (a.tel || a.client.join(" ")).match(/\+?\d[\d .-]{8,}\d/);
+    return { num: a.num, ref: a.ref, code: h.join(" "), suivi: pq, rdv: rv ? `${pad(rv[1])}:${rv[2] || "00"}` : a.rdv.join(" "), adresse: adr, lat, lon,
+      client: ph ? ph[0].replace(/[ .-]/g, "") : a.client.join(" "), commentaire: a.commentaire.join(" "), dossierUrl: a.dossierUrl };
+  });
+  return { date, depart: depart.join(" ").trim(), items: out };
+}
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const dayLabel = s => { const [y, mo, d] = s.split("-").map(Number); const dt = new Date(y, mo - 1, d); const l = dt.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }); return l.charAt(0).toUpperCase() + l.slice(1); };
+const demoTomorrow = () => { const d = new Date(Date.now() + 864e5); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const DEMO_PLANNING = () => ({ date: todayStr(), depart: "15 Rue des Dunes, 40110", items: [
+  { num: 1, ref: "AGN600620", code: "SJ 9I", suivi: "ILEF", rdv: "09:30", adresse: "69 Allée de Brichard 47240 LAFOX", client: "0600000001", commentaire: "réception", dossierUrl: null },
+  { num: 2, ref: "AGN500093", code: "SJ 72", suivi: "AMENI", rdv: "11:30", adresse: "05 rue des Noyers, 47500 SAINT-VITE", client: "0600000002", commentaire: "Réception (sans retard svp)", dossierUrl: null },
+  { num: 4, ref: "AGN601388", code: "SJ 72", suivi: "ILEF", rdv: "14:00", adresse: "Rue des anciens combattants d'Algérie", lat: 44.190646, lon: 0.602661, client: "0600000003", commentaire: "", dossierUrl: null },
+  { num: 5, ref: "AGN601411", code: "SJ 72", suivi: "AMENI", rdv: "15:30", adresse: "10 RUE LAFFON à BON ENCONTRE", client: "0600000004", commentaire: "Sans retard svp (rdv avec la mairie)", dossierUrl: null },
+  { num: 6, ref: "AGN601405", code: "SJ 9i", suivi: "ILEF", rdv: "16:30", adresse: "1714 RTE LAMARQUE à CASTELCULIER", client: "0600000005", commentaire: "", dossierUrl: null }] });
+
+let plannings = {}, dayShown = null;
+async function fetchPlannings() {
+  const q = encodeURIComponent(`"${CFG.planningSearch || "PLANNING DES INTERVENTIONS"}"`);
+  const r = await graph(`/me/messages?$search=${q}&$top=20&$select=id,subject,receivedDateTime,body`);
+  const res = {};
+  for (const msg of r.value.sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime))) {
+    const p = parsePlanning(msg.body.content || ""); if (!p.date || !p.items.length || res[p.date]) continue;
+    res[p.date] = { ...p, received: msg.receivedDateTime, source: "mail" };
+  }
+  return res;
+}
+async function loadPlannings(force) {
+  const c = await get("kv", "plannings").catch(() => null);
+  if (c) plannings = c.days || {};
+  if (DEMO()) { const p = DEMO_PLANNING(); plannings[p.date] = plannings[p.date] && plannings[p.date].source === "collé" ? plannings[p.date] : { ...p, source: "démo" }; }
+  renderDay();
+  if (DEMO() || !account || !navigator.onLine) return;
+  if (!force && c && Date.now() - c.at < 10 * 60e3) return;
+  try { const f = await fetchPlannings(); Object.assign(plannings, f); await savePlannings(); renderDay(); if (force) toast(Object.keys(f).length ? "Planning à jour" : "Aucun mail de planning trouvé"); }
+  catch (e) { toast("Planning : " + e.message, 5000); }
+}
+async function savePlannings() {
+  const lim = new Date(Date.now() - 14 * 864e5), ls = `${lim.getFullYear()}-${pad(lim.getMonth() + 1)}-${pad(lim.getDate())}`;
+  for (const k of Object.keys(plannings)) if (k < ls) delete plannings[k];
+  await put("kv", { at: Date.now(), days: plannings }, "plannings");
+}
+const mapsDest = it => it.lat != null ? `${it.lat},${it.lon}` : it.adresse;
+const mapsLink = it => `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(mapsDest(it))}&travelmode=driving`;
+const fmtTel = t => String(t || "").replace(/^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/, "$1 $2 $3 $4 $5");
+async function renderDay() {
+  const days = Object.keys(plannings).filter(d => d >= todayStr()).sort(), t = todayStr();
+  if (!dayShown || !plannings[dayShown]) dayShown = days[0] || null;
+  $("#day-chips").innerHTML = days.map(d => `<button class="chip${d === dayShown ? " on" : ""}" data-day="${d}">${d === t ? "Aujourd'hui" : esc(dayLabel(d).split(" ").slice(0, 2).join(" "))}</button>`).join("");
+  const p = plannings[dayShown];
+  $("#day-title").textContent = p ? dayLabel(dayShown) : "Ma journée";
+  if (!p) { $("#itv").innerHTML = `<li class="empty">${account ? "Aucun planning reçu pour aujourd'hui ou demain." : "Connectez-vous pour récupérer le planning envoyé par mail."}</li>`; $("#route").hidden = true; return; }
+  const list = p.items;
+  const crs = await all("crs");
+  $("#itv").innerHTML = list.map(it => {
+    const cr = crs.filter(c => c.itv && c.itv.ref === it.ref).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    const st = !cr ? "" : cr.status === "envoye" ? `<span class="pill ok">CR envoyé ✓</span>` : cr.status === "brouillon" ? `<span class="pill">CR en cours</span>` : `<span class="pill red">CR à envoyer</span>`;
+    return `<li class="card-i"><div class="tm">${esc(it.rdv)}</div><div class="bd">
+      <div class="rf"><b>${esc(it.ref)}</b> <span class="mut">${esc(it.code)}</span>${it.suivi ? ` <span class="pill">Suivi ${esc(it.suivi)}</span>` : ""} ${st}</div>
+      <div>${esc(it.adresse)}${it.lat != null ? `<br><span class="mut">${it.lat}, ${it.lon}</span>` : ""}</div>
+      ${it.commentaire ? `<div class="cm">${esc(it.commentaire)}</div>` : ""}
+      <div class="ac"><a class="btn ghost" href="${esc(mapsLink(it))}" target="_blank" rel="noopener">Y aller</a>${it.client ? `<a class="btn ghost" href="tel:${esc(it.client)}">${esc(fmtTel(it.client))}</a>` : ""}<button class="btn red" data-itv="${esc(it.ref)}">${cr ? "Ouvrir le CR" : "Faire le CR"}</button></div>
+    </div></li>`; }).join("");
+  const pts = list.map(mapsDest); $("#route").hidden = !pts.length;
+  if (pts.length) $("#route").href = `https://www.google.com/maps/dir/?api=1${p.depart ? `&origin=${encodeURIComponent(p.depart)}` : ""}&destination=${encodeURIComponent(pts[pts.length - 1])}${pts.length > 1 ? `&waypoints=${encodeURIComponent(pts.slice(0, -1).join("|"))}` : ""}&travelmode=driving`;
+}
+async function openIntervention(ref) {
+  const p = plannings[dayShown], it = p && p.items.find(i => i.ref === ref); if (!it) return;
+  const crs = (await all("crs")).filter(c => c.itv && c.itv.ref === ref).sort((a, b) => b.updatedAt - a.updatedAt);
+  if (crs[0]) { cur = crs[0]; return showCR(); }
+  const known = dossiers.find(d => ascii(d.name).toUpperCase().includes(ref));
+  cur = newCR(known || { id: null, name: ref, link: it.dossierUrl }, { ...it, date: dayShown });
+  if (!known && it.dossierUrl) cur.dossier.link = it.dossierUrl;
+  await put("crs", cur); showCR();
+}
+
+/* ---------- comptes rendus ---------- */
+let cur = null; // CR ouvert
+const newCR = (d, itv) => ({ id: uid(), itv: itv || (d.itv) || null, dossier: { id: d.id || null, name: d.name, webUrl: d.webUrl || null, link: d.link || null, driveId: d.driveId || null }, createdAt: isoLocal(new Date()), updatedAt: Date.now(), author: author(),
+  comment: "", contact: { ok: false, nom: "", qual: "", tel: "", mail: "", note: "" }, status: "brouillon", uploaded: {}, remote: null });
+async function openDossier(d) {
+  const crs = await all("crs");
+  const open = crs.find(c => c.dossier.name === d.name && c.status !== "envoye");
+  cur = open || newCR(d); if (!open) await put("crs", cur);
+  showCR();
+}
+async function saveCur() { if (!cur) return; cur.updatedAt = Date.now(); if (cur.status === "erreur") cur.status = "brouillon"; await put("crs", cur); }
+let saveT; const saveSoon = () => { clearTimeout(saveT); saveT = setTimeout(saveCur, 400); };
+
+async function renderHome() {
+  $("#demo-banner").hidden = !DEMO();
+  $("#net").textContent = navigator.onLine ? "En ligne" : "Hors ligne"; $("#net").className = "pill " + (navigator.onLine ? "ok" : "warn");
+  $("#user").textContent = account ? author() : "Non connecté";
+  $("#b-login").hidden = !!account || DEMO();
+  const crs = (await all("crs")).sort((a, b) => b.updatedAt - a.updatedAt);
+  const counts = {}; for (const p of await all("photos")) counts[p.crId] = (counts[p.crId] || 0) + 1;
+  const li = c => `<li data-cr="${esc(c.id)}"><span class="num">${counts[c.id] || 0}</span><span class="n">${esc(c.dossier.name)}<br><span class="mut">${c.status === "erreur" ? "⚠ " + esc(c.error || "Erreur d'envoi") : esc(fmtDT(new Date(c.updatedAt)))}</span></span><span class="d">${{ brouillon: "Brouillon", a_envoyer: "En attente", erreur: "À renvoyer", envoye: "Envoyé" }[c.status]}</span></li>`;
+  const pend = crs.filter(c => c.status === "a_envoyer" || c.status === "erreur");
+  $("#pending-sec").hidden = !pend.length; $("#pending-n").textContent = pend.length; $("#pending").innerHTML = pend.map(li).join("");
+  const dr = crs.filter(c => c.status === "brouillon" || c.status === "envoye").slice(0, 15);
+  $("#drafts").innerHTML = dr.length ? dr.map(li).join("") : `<li class="empty">Aucun CR. Choisissez un dossier ci-dessous.</li>`;
+  renderDossiers(); renderDay();
+}
+
+async function showCR() {
+  view("v-cr");
+  $("#cr-dossier").textContent = cur.dossier.name;
+  $("#cr-sub").textContent = `Commencé le ${fmtDT(new Date(cur.createdAt))} · ${cur.author}`;
+  const st = { brouillon: ["", "Brouillon enregistré sur le téléphone"], a_envoyer: ["warn", "En attente de réseau pour l'envoi"], erreur: ["red", "Envoi échoué : " + (cur.error || "")], envoye: ["ok", "Envoyé dans SharePoint"] }[cur.status];
+  $("#cr-status").innerHTML = `<span class="pill ${st[0]}">${esc(st[1])}</span>` + (cur.remote && cur.remote.webUrl ? ` <a href="${esc(cur.remote.webUrl)}" target="_blank" rel="noopener">Ouvrir le dossier</a>` : "");
+  const iv = cur.itv; $("#cr-itv").hidden = !iv;
+  if (iv) $("#cr-itv").innerHTML = `<div><b>RDV ${esc(iv.rdv)}</b>${iv.date ? " · " + esc(dayLabel(iv.date)) : ""}${iv.code ? ` · <span class="mut">${esc(iv.code)}</span>` : ""}${iv.suivi ? ` · Suivi <b>${esc(iv.suivi)}</b>` : ""}</div><div>${esc(iv.adresse)}</div>${iv.commentaire ? `<div class="cm">${esc(iv.commentaire)}</div>` : ""}<div class="ac"><a class="btn ghost" href="${esc(mapsLink(iv))}" target="_blank" rel="noopener">Y aller</a>${iv.client ? `<a class="btn ghost" href="tel:${esc(iv.client)}">Client ${esc(fmtTel(iv.client))}</a>` : ""}${iv.dossierUrl ? `<a class="btn ghost" href="${esc(iv.dossierUrl)}" target="_blank" rel="noopener">Dossier</a>` : ""}</div>`;
+  $("#comment").value = cur.comment;
+  const c = cur.contact; $("#c-ok").checked = c.ok; $("#c-fields").hidden = !c.ok;
+  $("#c-nom").value = c.nom; $("#c-qual").value = c.qual; $("#c-tel").value = c.tel; $("#c-mail").value = c.mail; $("#c-note").value = c.note;
+  const ro = cur.status === "envoye";
+  document.querySelectorAll("#v-cr textarea,#v-cr input,#v-cr select").forEach(e => e.disabled = ro);
+  $("#b-send").disabled = ro; $("#b-shot2").disabled = ro;
+  await renderPhotos();
+}
+async function renderPhotos() {
+  const ps = (await photosOf(cur.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
+  $("#ph-n").textContent = ps.length;
+  const ro = cur.status === "envoye";
+  $("#photos").innerHTML = ps.map((p, i) => `<div class="ph" data-p="${esc(p.id)}"><img src="${p.thumb}" alt="Photo ${i + 1}" data-zoom>
+    <div class="meta"><b>N° ${i + 1}</b> · ${esc(fmtDT(new Date(p.takenAt)))}${p.source === "galerie" ? ` · <span style="color:var(--warn)">galerie</span>` : ""}<br>${p.lat != null ? `${p.lat.toFixed(6)}, ${p.lon.toFixed(6)}${p.acc ? ` ±${Math.round(p.acc)} m` : ""}` : `<span style="color:var(--red)">GPS non disponible</span>`}</div>
+    <textarea data-note placeholder="Note de la photo" ${ro ? "disabled" : ""}>${esc(p.note)}</textarea>
+    ${ro ? "" : `<div class="row"><span class="mut"></span><button class="x" data-del>Supprimer</button></div>`}</div>`).join("")
+    + (ro ? "" : `<button class="shot" id="b-shot"><span>＋</span>Prendre une photo</button><button class="shot gal" id="b-gal"><span>▦</span>Depuis la galerie</button>`);
+}
+
+/* ---------- appareil photo + GPS ---------- */
+let stream = null, facing = "environment", gpsWatch = null, pos = null, clockT = null, pending = null, shotsThisSession = 0;
+function gpsState() {
+  if (!pos) return ["red", "GPS : recherche…"];
+  const age = (Date.now() - pos.at) / 1000;
+  if (age > 30) return ["red", "GPS : signal perdu"];
+  return [pos.acc <= 15 ? "ok" : pos.acc <= 50 ? "warn" : "red", `GPS ±${Math.round(pos.acc)} m`];
+}
+function overlayLines(d) {
+  const l = [cur.dossier.name, `${fmtDate(d)}  ${fmtTime(d)}  (UTC${tzOff(d)})`];
+  l.push(pos && (Date.now() - pos.at) < 30000 ? `GPS ${pos.lat.toFixed(6)}, ${pos.lon.toFixed(6)}  ±${Math.round(pos.acc)} m${pos.alt != null ? `  alt ${Math.round(pos.alt)} m` : ""}` : "GPS NON DISPONIBLE");
+  l.push(author());
+  return l;
+}
+function tickCam() {
+  const [cls, txt] = gpsState(); const g = $("#gps"); g.className = "pill " + cls; g.textContent = txt;
+  const d = new Date(); $("#clock").textContent = fmtTime(d);
+  $("#ov").innerHTML = overlayLines(d).map(esc).join("<br>");
+}
+async function openCam() {
+  view("v-cam", true); shotsThisSession = 0; $("#cam-n").textContent = "0";
+  $("#review").classList.remove("on"); $("#cam-bot").style.display = ""; $("#preview").hidden = true; $("#cam-err").style.display = "none";
+  if (navigator.geolocation) {
+    gpsWatch = navigator.geolocation.watchPosition(p => { pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude, at: Date.now(), gpsAt: p.timestamp }; },
+      e => { if (e.code === 1) camErr("La localisation est refusée. Autorisez-la pour cette appli dans les réglages du téléphone : sans elle, les photos ne seront pas géolocalisées."); },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+  }
+  clockT = setInterval(tickCam, 500); tickCam();
+  await startStream();
+}
+async function startStream() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+    $("#video").srcObject = stream; await $("#video").play().catch(() => {});
+  } catch (e) { camErr("Impossible d'ouvrir l'appareil photo (" + e.name + "). Autorisez la caméra pour cette appli, et ouvrez-la en HTTPS."); }
+}
+function camErr(m) { const el = $("#cam-err"); el.textContent = m; el.style.display = "flex"; }
+function closeCam() {
+  clearInterval(clockT); if (gpsWatch != null) navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null;
+  if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; pending = null;
+  view("v-cr"); renderPhotos();
+}
+function dms(deg) { const a = Math.abs(deg), d = Math.floor(a), m = Math.floor((a - d) * 60), s = Math.round(((a - d) * 60 - m) * 60 * 1000); return [[d, 1], [m, 1], [s, 1000]]; }
+function exifDT(d) { return `${d.getFullYear()}:${pad(d.getMonth() + 1)}:${pad(d.getDate())} ${fmtTime(d)}`; }
+async function capture() {
+  const v = $("#video"); if (!v.videoWidth) return toast("Caméra pas prête");
+  const d = new Date(), lines = overlayLines(d), P = pos && (Date.now() - pos.at) < 30000 ? { ...pos } : null;
+  let w = v.videoWidth, h = v.videoHeight; const k = Math.min(1, CFG.maxPhotoSide / Math.max(w, h)); w = Math.round(w * k); h = Math.round(h * k);
+  const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d");
+  x.drawImage(v, 0, 0, w, h);
+  const fs = Math.max(16, Math.round(Math.min(w, h) / 30)), lh = Math.round(fs * 1.3), band = lh * lines.length + fs;
+  x.fillStyle = "rgba(0,0,0,.6)"; x.fillRect(0, h - band, w, band);
+  x.fillStyle = "#e4002b"; x.fillRect(0, h - band, Math.round(fs * .35), band);
+  x.font = `600 ${fs}px Archivo, Arial, sans-serif`; x.textBaseline = "top";
+  lines.forEach((t, i) => { x.fillStyle = i === 2 && !P ? "#ff6b6b" : "#fff"; x.fillText(t, fs, h - band + fs / 2 + i * lh, w - fs * 1.5); });
+  let url = c.toDataURL("image/jpeg", CFG.jpegQuality);
+  try {
+    const z = { "0th": {}, Exif: {}, GPS: {} };
+    z["0th"][piexif.ImageIFD.ImageDescription] = ascii(`${cur.dossier.name} | CR piquetage`);
+    z["0th"][piexif.ImageIFD.Artist] = ascii(author()); z["0th"][piexif.ImageIFD.Software] = "CR Piquetage";
+    z["0th"][piexif.ImageIFD.DateTime] = exifDT(d); z.Exif[piexif.ExifIFD.DateTimeOriginal] = exifDT(d); z.Exif[piexif.ExifIFD.DateTimeDigitized] = exifDT(d);
+    if (P) {
+      z.GPS[piexif.GPSIFD.GPSVersionID] = [2, 3, 0, 0];
+      z.GPS[piexif.GPSIFD.GPSLatitudeRef] = P.lat >= 0 ? "N" : "S"; z.GPS[piexif.GPSIFD.GPSLatitude] = dms(P.lat);
+      z.GPS[piexif.GPSIFD.GPSLongitudeRef] = P.lon >= 0 ? "E" : "W"; z.GPS[piexif.GPSIFD.GPSLongitude] = dms(P.lon);
+      if (P.alt != null) { z.GPS[piexif.GPSIFD.GPSAltitudeRef] = P.alt < 0 ? 1 : 0; z.GPS[piexif.GPSIFD.GPSAltitude] = [Math.round(Math.abs(P.alt) * 100), 100]; }
+      z.GPS[piexif.GPSIFD.GPSHPositioningError] = [Math.round(P.acc * 100), 100];
+      const u = new Date(P.gpsAt || Date.now());
+      z.GPS[piexif.GPSIFD.GPSDateStamp] = `${u.getUTCFullYear()}:${pad(u.getUTCMonth() + 1)}:${pad(u.getUTCDate())}`;
+      z.GPS[piexif.GPSIFD.GPSTimeStamp] = [[u.getUTCHours(), 1], [u.getUTCMinutes(), 1], [u.getUTCSeconds(), 1]];
+    }
+    url = piexif.insert(piexif.dump(z), url);
+  } catch (e) { console.warn("EXIF", e); }
+  const blob = await (await fetch(url)).blob();
+  const t = document.createElement("canvas"), tk = 480 / Math.max(w, h); t.width = Math.round(w * tk); t.height = Math.round(h * tk);
+  t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
+  pending = { id: uid(), crId: cur.id, blob, thumb: t.toDataURL("image/jpeg", .7), takenAt: isoLocal(d), lat: P ? P.lat : null, lon: P ? P.lon : null, acc: P ? P.acc : null, alt: P ? P.alt : null, w, h, note: "" };
+  $("#preview").src = URL.createObjectURL(blob); $("#preview").hidden = false;
+  $("#cam-bot").style.display = "none"; $("#review").classList.add("on"); $("#r-note").value = "";
+  if (!P) toast("Attention : photo sans position GPS", 3500);
+}
+async function keep(done) {
+  if (!pending) return; pending.note = $("#r-note").value.trim(); await put("photos", pending); await saveCur();
+  shotsThisSession++; $("#cam-n").textContent = shotsThisSession; URL.revokeObjectURL($("#preview").src); pending = null;
+  if (done) return closeCam();
+  $("#preview").hidden = true; $("#review").classList.remove("on"); $("#cam-bot").style.display = "";
+}
+function retake() { pending = null; URL.revokeObjectURL($("#preview").src); $("#preview").hidden = true; $("#review").classList.remove("on"); $("#cam-bot").style.display = ""; }
+
+
+/* ---------- photos importées depuis la galerie ---------- */
+function exifInfo(dataUrl) {
+  try {
+    const e = piexif.load(dataUrl), x = e.Exif || {}, g = e.GPS || {};
+    let date = null; const dt = x[piexif.ExifIFD.DateTimeOriginal] || (e["0th"] || {})[piexif.ImageIFD.DateTime];
+    if (dt) { const m = String(dt).match(/(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/); if (m) date = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]); }
+    const deg = r => r ? r[0][0] / r[0][1] + r[1][0] / r[1][1] / 60 + r[2][0] / r[2][1] / 3600 : null;
+    let lat = deg(g[piexif.GPSIFD.GPSLatitude]), lon = deg(g[piexif.GPSIFD.GPSLongitude]);
+    if (lat != null && g[piexif.GPSIFD.GPSLatitudeRef] === "S") lat = -lat;
+    if (lon != null && g[piexif.GPSIFD.GPSLongitudeRef] === "W") lon = -lon;
+    if (lat === 0 && lon === 0) lat = lon = null;
+    return { date, lat, lon };
+  } catch { return { date: null, lat: null, lon: null }; }
+}
+const fileToDataURL = f => new Promise((r, j) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.onerror = j; fr.readAsDataURL(f); });
+function hereNow() { return new Promise(res => { if (!navigator.geolocation) return res(null);
+  navigator.geolocation.getCurrentPosition(p => res({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude }), () => res(null), { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }); }); }
+async function importFiles(files) {
+  if (!files.length) return;
+  toast(`Ajout de ${files.length} photo(s)…`, 6000);
+  const here = await hereNow(); let n = 0, noGps = 0;
+  for (const f of files) {
+    try {
+      const url = await fileToDataURL(f), ex = /jpe?g/i.test(f.type) || /^data:image\/jpe?g/.test(url) ? exifInfo(url) : { date: null, lat: null, lon: null };
+      const bmp = await createImageBitmap(f, { imageOrientation: "from-image" }).catch(() => loadImg(url));
+      let w = bmp.width, h = bmp.height; const k = Math.min(1, CFG.maxPhotoSide / Math.max(w, h)); w = Math.round(w * k); h = Math.round(h * k);
+      const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d"); x.drawImage(bmp, 0, 0, w, h);
+      const taken = ex.date || (f.lastModified ? new Date(f.lastModified) : new Date());
+      const gps = ex.lat != null ? { lat: ex.lat, lon: ex.lon, acc: null, src: "photo" } : here ? { ...here, src: "ajout" } : null;
+      if (!gps) noGps++;
+      const lines = [cur.dossier.name,
+        `${fmtDate(taken)}  ${fmtTime(taken)}  ${ex.date ? "(date de la photo)" : "(date du fichier)"}`,
+        gps ? `GPS ${gps.lat.toFixed(6)}, ${gps.lon.toFixed(6)}${gps.acc ? `  ±${Math.round(gps.acc)} m` : ""}  ${gps.src === "photo" ? "(position de la photo)" : "(position à l'ajout)"}` : "GPS NON DISPONIBLE",
+        `${author()} · photo importée de la galerie le ${fmtDT(new Date())}`];
+      const fs = Math.max(16, Math.round(Math.min(w, h) / 30)), lh = Math.round(fs * 1.3), band = lh * lines.length + fs;
+      x.fillStyle = "rgba(0,0,0,.6)"; x.fillRect(0, h - band, w, band); x.fillStyle = "#b86e00"; x.fillRect(0, h - band, Math.round(fs * .35), band);
+      x.font = `600 ${fs}px Archivo, Arial, sans-serif`; x.textBaseline = "top";
+      lines.forEach((t, i) => { x.fillStyle = i === 2 && !gps ? "#ff6b6b" : "#fff"; x.fillText(t, fs, h - band + fs / 2 + i * lh, w - fs * 1.5); });
+      let out = c.toDataURL("image/jpeg", CFG.jpegQuality);
+      try {
+        const z = { "0th": {}, Exif: {}, GPS: {} };
+        z["0th"][piexif.ImageIFD.ImageDescription] = ascii(`${cur.dossier.name} | CR piquetage | photo importee de la galerie`);
+        z["0th"][piexif.ImageIFD.Artist] = ascii(author()); z["0th"][piexif.ImageIFD.Software] = "CR Piquetage (import galerie)";
+        z.Exif[piexif.ExifIFD.DateTimeOriginal] = exifDT(taken); z["0th"][piexif.ImageIFD.DateTime] = exifDT(new Date());
+        if (gps) { z.GPS[piexif.GPSIFD.GPSVersionID] = [2, 3, 0, 0]; z.GPS[piexif.GPSIFD.GPSLatitudeRef] = gps.lat >= 0 ? "N" : "S"; z.GPS[piexif.GPSIFD.GPSLatitude] = dms(gps.lat); z.GPS[piexif.GPSIFD.GPSLongitudeRef] = gps.lon >= 0 ? "E" : "W"; z.GPS[piexif.GPSIFD.GPSLongitude] = dms(gps.lon); }
+        out = piexif.insert(piexif.dump(z), out);
+      } catch (e) { console.warn(e); }
+      const blob = await (await fetch(out)).blob();
+      const t = document.createElement("canvas"), tk = 480 / Math.max(w, h); t.width = Math.round(w * tk); t.height = Math.round(h * tk); t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
+      await put("photos", { id: uid(), crId: cur.id, blob, thumb: t.toDataURL("image/jpeg", .7), takenAt: isoLocal(taken), lat: gps ? gps.lat : null, lon: gps ? gps.lon : null, acc: gps ? gps.acc : null, alt: gps && gps.alt != null ? gps.alt : null, w, h, note: "", source: "galerie", gpsSource: gps ? gps.src : null, dateSource: ex.date ? "exif" : "fichier", importedAt: isoLocal(new Date()) });
+      n++;
+    } catch (e) { console.warn("import", e); }
+  }
+  await saveCur(); renderPhotos();
+  toast(`${n} photo(s) ajoutée(s)${noGps ? ` · ${noGps} sans position GPS` : ""}`, 4000);
+}
+
+/* ---------- PDF du compte rendu ---------- */
+const loadImg = src => new Promise((r, j) => { const i = new Image(); i.onload = () => r(i); i.onerror = j; i.src = src; });
+async function buildPDF(cr, ps) {
+  const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit: "mm", format: "a4" }); const W = 210, M = 14; let y = 0;
+  const head = () => { doc.setFillColor(228, 0, 43); doc.rect(0, 0, W, 4, "F"); y = 16; };
+  const txt = (s, size = 10, bold = false, color = [14, 14, 14]) => { doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); doc.setTextColor(...color); const ls = doc.splitTextToSize(String(s || "—"), W - 2 * M); ls.forEach(l => { if (y > 282) { doc.addPage(); head(); } doc.text(l, M, y); y += size * .45; }); y += 1.5; };
+  head();
+  txt("COMPTE RENDU DE PIQUETAGE", 9, true, [228, 0, 43]); y += 3; txt(cr.dossier.name, 18, true); y += 1;
+  txt(`Piqueteur : ${cr.author}     Début : ${fmtDT(new Date(cr.createdAt))}     Envoi : ${fmtDT(new Date())}`, 9, false, [90, 90, 90]);
+  txt(`Photos : ${ps.length}`, 9, false, [90, 90, 90]); y += 3;
+  if (cr.itv) { const v = cr.itv; txt("Intervention", 12, true); txt([`Rendez-vous : ${v.rdv}${v.date ? " le " + dayLabel(v.date) : ""}${v.code ? "   ·   " + v.code : ""}`, (v.suivi || v.piqueteur) && `Suivi du dossier : ${v.suivi || v.piqueteur}`, `Adresse : ${v.adresse}${v.lat != null ? ` (${v.lat}, ${v.lon})` : ""}`, v.client && `Client (planning) : ${fmtTel(v.client)}`, v.commentaire && `Consigne : ${v.commentaire}`].filter(Boolean).join("\n"), 10); y += 3; }
+  txt("Commentaire détaillé", 12, true); txt(cr.comment || "Aucun commentaire.", 10); y += 3;
+  txt("Contact client", 12, true);
+  const c = cr.contact;
+  txt(c.ok ? [c.nom && `Nom : ${c.nom}${c.qual ? " (" + c.qual + ")" : ""}`, c.tel && `Téléphone : ${c.tel}`, c.mail && `E-mail : ${c.mail}`, c.note && `Remarque : ${c.note}`].filter(Boolean).join("\n") || "Récupéré (détails non saisis)" : "Contact client non récupéré.", 10);
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i];
+    if (i % 2 === 0) { doc.addPage(); head(); }
+    const url = await new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(p.blob); });
+    const img = await loadImg(url); const cv = document.createElement("canvas"), k = Math.min(1, 1400 / Math.max(img.width, img.height));
+    cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k); cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+    const bw = W - 2 * M, bh = 100, r = Math.min(bw / cv.width, bh / cv.height), iw = cv.width * r, ih = cv.height * r;
+    doc.addImage(cv.toDataURL("image/jpeg", .8), "JPEG", M + (bw - iw) / 2, y, iw, ih); y += ih + 5;
+    txt(`Photo ${i + 1} · ${fmtDT(new Date(p.takenAt))} · ${p.lat != null ? `${p.lat.toFixed(6)}, ${p.lon.toFixed(6)}${p.acc ? ` (±${Math.round(p.acc)} m)` : ""}` : "GPS non disponible"}${p.source === "galerie" ? ` · importée de la galerie (${p.gpsSource === "photo" ? "GPS de la photo" : p.gpsSource === "ajout" ? "GPS au moment de l'ajout" : "sans GPS"})` : " · prise dans l'appli"}`, 9, true);
+    if (p.note) txt(p.note, 10); y += 4;
+  }
+  const n = doc.getNumberOfPages();
+  for (let i = 1; i <= n; i++) { doc.setPage(i); doc.setFontSize(8); doc.setTextColor(120); doc.text(`${cr.dossier.name} — page ${i}/${n}`, M, 292); }
+  return doc.output("blob");
+}
+
+/* ---------- envoi au dossier SharePoint ---------- */
+let sending = false;
+function check(cr, ps) {
+  const e = [];
+  if (!ps.length) e.push("Ajoutez au moins une photo.");
+  if (!cr.comment.trim()) e.push("Le commentaire détaillé est vide.");
+  if (cr.contact.ok && !cr.contact.nom.trim() && !cr.contact.tel.trim()) e.push("Contact coché : indiquez au moins un nom ou un téléphone.");
+  return e;
+}
+async function resolveDossier(cr) {
+  if (cr.dossier.id) return;
+  const link = cr.dossier.link || (cr.itv && cr.itv.dossierUrl);
+  if (link && /sharepoint\.com|onedrive|1drv\.ms/i.test(link)) {
+    try {
+      const enc = "u!" + btoa(unescape(encodeURIComponent(link))).replace(/=+$/, "").replace(/\//g, "_").replace(/\+/g, "-");
+      const x = await graph(`/shares/${enc}/driveItem?$select=id,name,folder,parentReference,webUrl`);
+      cr.dossier.id = x.folder ? x.id : x.parentReference.id; cr.dossier.driveId = x.parentReference.driveId; cr.dossier.webUrl = x.webUrl; return;
+    } catch (e) { console.warn("lien dossier", e); }
+  }
+  const ref = (cr.itv && cr.itv.ref) || cr.dossier.name;
+  let list = dossiers; try { list = await listDossiers(); } catch {}
+  const f = list.find(d => ascii(d.name).toUpperCase().includes(ascii(ref).toUpperCase()));
+  if (f) { cr.dossier.id = f.id; return; }
+  const D = await drive(), root = await graph(`/drives/${D}/root:/${encPath(CFG.rootFolder)}`);
+  cr.dossier.id = (await childFolder(root.id, safeName(cr.dossier.name), "fail", D)).id;
+}
+async function sendCR(cr, prog) {
+  const ps = (await photosOf(cr.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
+  const ref = safeName(cr.dossier.name.split("·")[0]), d0 = new Date(cr.createdAt), base = `${ref}_${stamp(d0)}`;
+  const steps = ps.length + 2; let done = 0; const step = () => prog && prog(++done / steps);
+  const pdf = await buildPDF(cr, ps);
+  if (DEMO()) {
+    for (const p of ps) { await sleep(250); step(); }
+    cr.lastPdf = pdf; step(); step();
+    cr.status = "envoye"; cr.sentAt = Date.now(); cr.remote = { demo: true }; await put("crs", cr); return pdf;
+  }
+  if (!cr.remote) {
+    await resolveDossier(cr); const D = cr.dossier.driveId || await drive();
+    const sub = await childFolder(cr.dossier.id, CFG.crSubfolder, "fail", D);
+    const f = await childFolder(sub.id, `${d0.getFullYear()}-${pad(d0.getMonth() + 1)}-${pad(d0.getDate())} ${pad(d0.getHours())}h${pad(d0.getMinutes())} - ${safeName(cr.author)}`, "rename", D);
+    cr.remote = { id: f.id, webUrl: f.webUrl, driveId: D }; await put("crs", cr);
+  }
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i];
+    if (!cr.uploaded[p.id]) { const r = await uploadFile(cr.remote.id, `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, p.blob, null, cr.remote.driveId); cr.uploaded[p.id] = r && r.id; await put("crs", cr); }
+    step();
+  }
+  const data = { dossier: cr.dossier.name, intervention: cr.itv, piqueteur: cr.author, debut: cr.createdAt, envoi: isoLocal(new Date()), commentaire: cr.comment, contact_client: cr.contact,
+    photos: ps.map((p, i) => ({ numero: i + 1, fichier: `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, horodatage: p.takenAt, latitude: p.lat, longitude: p.lon, precision_m: p.acc, altitude_m: p.alt, note: p.note, source: p.source || "appli", source_gps: p.gpsSource || (p.lat != null ? "appli" : null), source_date: p.dateSource || "appli" })) };
+  await uploadFile(cr.remote.id, `CR_${base}.json`, new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }), null, cr.remote.driveId); step();
+  await uploadFile(cr.remote.id, `CR_${base}.pdf`, pdf, null, cr.remote.driveId); step();
+  cr.status = "envoye"; cr.sentAt = Date.now(); cr.error = null; await put("crs", cr);
+  return pdf;
+}
+async function sendFlow() {
+  await saveCur();
+  const ps = await photosOf(cur.id), errs = check(cur, ps);
+  if (errs.length) return dialog(`<h3>Avant d'envoyer</h3>${errs.map(e => `<p>• ${esc(e)}</p>`).join("")}<div class="acts"><button class="btn red" data-close>Compléter</button>${ps.length ? `<button class="btn ghost" data-force>Envoyer quand même</button>` : ""}</div>`, a => a === "force" && doSend());
+  doSend();
+}
+async function doSend() {
+  if (!navigator.onLine && !DEMO()) { cur.status = "a_envoyer"; await put("crs", cur); toast("Pas de réseau : le CR partira automatiquement dès le retour du réseau.", 4000); return showCR(); }
+  if (!account && !DEMO()) { cur.status = "a_envoyer"; await put("crs", cur); return login(); }
+  dialog(`<h3>Envoi en cours…</h3><p class="mut">Gardez l'appli ouverte.</p><div class="prog"><i id="pg"></i></div>`);
+  sending = true;
+  try {
+    const pdf = await sendCR(cur, f => { const g = $("#pg"); if (g) g.style.width = Math.round(f * 100) + "%"; });
+    const u = URL.createObjectURL(pdf);
+    dialog(`<h3>CR envoyé ✓</h3><p>${DEMO() ? "Mode démo : rien n'a été envoyé à SharePoint, mais le PDF est généré." : `Photos, PDF et données sont dans <b>${esc(cur.dossier.name)} / ${esc(CFG.crSubfolder)}</b>.`}</p><div class="acts"><a class="btn red" href="${u}" download="CR_${esc(safeName(cur.dossier.name))}.pdf" target="_blank">Voir le PDF</a>${cur.remote && cur.remote.webUrl ? `<a class="btn ghost" href="${esc(cur.remote.webUrl)}" target="_blank" rel="noopener">Ouvrir dans SharePoint</a>` : ""}<button class="btn ghost" data-close>Fermer</button></div>`);
+  } catch (e) {
+    cur.status = "erreur"; cur.error = e.message; await put("crs", cur);
+    dialog(`<h3>Envoi échoué</h3><p>${esc(e.message)}</p><p class="mut">Le CR et les photos restent sur le téléphone. Vous pourrez le renvoyer depuis l'accueil.</p><div class="acts"><button class="btn red" data-close>OK</button></div>`);
+  }
+  sending = false; showCR();
+}
+async function sendQueue() {
+  if (sending || !navigator.onLine || (!account && !DEMO())) return;
+  const q = (await all("crs")).filter(c => c.status === "a_envoyer" || c.status === "erreur"); if (!q.length) return;
+  sending = true; let ok = 0;
+  for (const c of q) { try { await sendCR(c); ok++; } catch (e) { c.status = "erreur"; c.error = e.message; await put("crs", c); } }
+  sending = false; if (ok) toast(`${ok} CR envoyé${ok > 1 ? "s" : ""} dans SharePoint`); renderHome();
+}
+
+/* ---------- fenêtres ---------- */
+let dlgCb = null;
+function dialog(html, cb) { dlgCb = cb || null; $("#dlg-card").innerHTML = html; $("#dlg").classList.add("on"); }
+function closeDlg() { $("#dlg").classList.remove("on"); }
+$("#dlg").addEventListener("click", e => {
+  if (e.target.id === "dlg" && !sending) return closeDlg();
+  const b = e.target.closest("[data-close],[data-force],[data-act]"); if (!b) return;
+  const a = b.dataset.act || (b.hasAttribute("data-force") ? "force" : "close");
+  closeDlg(); dlgCb && dlgCb(a, b);
+});
+
+/* ---------- navigation ---------- */
+function view(id, keepScroll) {
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.id === id));
+  if (!keepScroll) scrollTo(0, 0);
+  if (id === "v-home") renderHome();
+}
+
+/* ---------- réglages ---------- */
+const FIELDS = [["tenantId", "ID du locataire (tenant)"], ["clientId", "ID d'application (client)"], ["spHost", "Hôte SharePoint"], ["sitePath", "Chemin du site"], ["library", "Bibliothèque"], ["rootFolder", "Dossier des chantiers"], ["crSubfolder", "Sous-dossier des CR"]];
+async function showSettings() {
+  view("v-set");
+  $("#set-form").innerHTML = FIELDS.map(([k, l]) => `<label for="s-${k}">${l}</label><input id="s-${k}" value="${esc(CFG[k])}" autocomplete="off" autocapitalize="off" spellcheck="false">`).join("");
+  const ps = await all("photos"), sz = ps.reduce((s, p) => s + (p.blob ? p.blob.size : 0), 0);
+  $("#storage").textContent = `${ps.length} photo(s) sur le téléphone, ${(sz / 1048576).toFixed(1)} Mo.`;
+  $("#set-msg").textContent = DEMO() ? "Mode démo actif (ID d'application vide)." : "";
+}
+
+/* ---------- événements ---------- */
+$("#b-settings").onclick = showSettings;
+$("#b-setback").onclick = () => view("v-home");
+$("#b-login").onclick = login;
+$("#b-logout").onclick = () => { if (pca && account) pca.logoutRedirect({ account }); };
+$("#b-setsave").onclick = () => { const o = {}; FIELDS.forEach(([k]) => o[k] = $("#s-" + k).value.trim()); try { localStorage.setItem("crp.cfg", JSON.stringify(o)); } catch {} del("kv", "drive"); del("kv", "dossiers"); location.reload(); };
+$("#b-setreset").onclick = () => { try { localStorage.removeItem("crp.cfg"); } catch {} del("kv", "drive"); del("kv", "dossiers"); location.reload(); };
+$("#b-test").onclick = async () => { const m = $("#set-msg"); if (DEMO()) return m.textContent = "Mode démo : renseignez d'abord l'ID d'application."; m.textContent = "Test…"; try { driveId = null; await del("kv", "drive"); await drive(); const l = await listDossiers(); m.textContent = `Connexion OK : ${l.length} dossier(s) trouvé(s) dans « ${CFG.rootFolder} ».`; } catch (e) { m.textContent = "Échec : " + e.message; } };
+$("#b-purge").onclick = () => dialog(`<h3>Supprimer les CR envoyés ?</h3><p>Les CR marqués « Envoyé » et leurs photos seront effacés de ce téléphone. Ils restent dans SharePoint.</p><div class="acts"><button class="btn red" data-act="ok">Supprimer du téléphone</button><button class="btn ghost" data-close>Annuler</button></div>`, async a => {
+  if (a !== "ok") return; for (const c of (await all("crs")).filter(c => c.status === "envoye")) { for (const p of await photosOf(c.id)) await del("photos", p.id); await del("crs", c.id); } showSettings(); toast("Nettoyé"); });
+$("#q").addEventListener("input", renderDossiers);
+$("#b-refresh").onclick = () => DEMO() ? toast("Mode démo") : (account ? loadDossiers(true).then(() => toast("Liste à jour")) : login());
+$("#dossiers").addEventListener("click", e => { const li = e.target.closest("[data-d]"); if (li) openDossier(dossiers.find(d => d.id === li.dataset.d)); });
+const openCrLi = async e => { const li = e.target.closest("[data-cr]"); if (!li) return; cur = await get("crs", li.dataset.cr); showCR(); };
+$("#drafts").addEventListener("click", openCrLi); $("#pending").addEventListener("click", openCrLi);
+$("#b-sendall").onclick = sendQueue;
+$("#day-chips").addEventListener("click", e => { const b = e.target.closest("[data-day]"); if (b) { dayShown = b.dataset.day; renderDay(); } });
+$("#itv").addEventListener("click", e => { const b = e.target.closest("[data-itv]"); if (b) openIntervention(b.dataset.itv); });
+$("#b-planref").onclick = () => DEMO() ? toast("Mode démo : planning d'exemple") : (account ? loadPlannings(true) : login());
+$("#b-paste").onclick = () => dialog(`<h3>Coller le planning</h3><p class="mut">Ouvrez le mail « Planning des interventions », sélectionnez tout son contenu, copiez-le, puis collez-le ici.</p><div id="paste" contenteditable="true" style="min-height:140px;max-height:40dvh;overflow:auto;border:1.5px solid var(--line);border-radius:6px;padding:10px;font-size:14px"></div><div class="acts"><button class="btn red" data-act="ok">Importer</button><button class="btn ghost" data-close>Annuler</button></div>`, a => {
+  if (a !== "ok") return; const p = parsePlanning(window.__paste || "");
+  if (!p.items.length) return toast("Aucune intervention reconnue dans le texte collé", 4000);
+  p.date = p.date || todayStr(); plannings[p.date] = { ...p, source: "collé" }; dayShown = p.date; savePlannings(); renderDay(); toast(`${p.items.length} interventions importées`); });
+document.addEventListener("input", e => { if (e.target.id === "paste") window.__paste = e.target.innerHTML; });
+$("#b-manual").onclick = () => { window.__mref = ""; dialog(`<h3>Dossier absent de la liste</h3><label for="m-ref">Référence du dossier</label><input id="m-ref" placeholder="ex : FI-2026-0450 · Commune · Rue"><p class="mut">Le dossier sera créé dans « ${esc(CFG.rootFolder)} » à l'envoi s'il n'existe pas.</p><div class="acts"><button class="btn red" data-act="ok">Commencer le CR</button><button class="btn ghost" data-close>Annuler</button></div>`, a => {
+  if (a !== "ok") return; const n = (window.__mref || "").trim(); if (!n) return toast("Indiquez une référence");
+  const ex = dossiers.find(d => ascii(d.name).toLowerCase() === ascii(n).toLowerCase()); openDossier(ex || { id: null, name: n }); }); };
+document.addEventListener("input", e => { if (e.target.id === "m-ref") window.__mref = e.target.value; });
+
+$("#b-back").onclick = async () => { await saveCur(); view("v-home"); };
+$("#b-more").onclick = () => dialog(`<h3>${esc(cur.dossier.name)}</h3><div class="acts"><button class="btn ghost" data-act="pdf">Aperçu du PDF</button>${cur.status === "envoye" ? `<button class="btn ghost" data-act="again">Nouveau CR sur ce dossier</button>` : ""}<button class="btn ghost" data-act="del" style="color:var(--red)">Supprimer ce CR du téléphone</button><button class="btn ghost" data-close>Fermer</button></div>`, async a => {
+  if (a === "pdf") { const ps = (await photosOf(cur.id)).sort((x, y) => x.takenAt.localeCompare(y.takenAt)); toast("Création du PDF…"); const u = URL.createObjectURL(await buildPDF(cur, ps)); dialog(`<h3>PDF prêt</h3><div class="acts"><a class="btn red" href="${u}" target="_blank" download="CR_${esc(safeName(cur.dossier.name))}.pdf">Ouvrir le PDF</a><button class="btn ghost" data-close>Fermer</button></div>`); }
+  if (a === "again") { cur = newCR(cur.dossier, cur.itv); await put("crs", cur); showCR(); }
+  if (a === "del") dialog(`<h3>Supprimer ce CR ?</h3><p>Le CR et ses photos seront effacés de ce téléphone${cur.status === "envoye" ? " (la copie SharePoint reste)" : " et n'ont pas été envoyés : ils seront perdus"}.</p><div class="acts"><button class="btn red" data-act="yes">Supprimer</button><button class="btn ghost" data-close>Annuler</button></div>`, async b => {
+    if (b !== "yes") return; for (const p of await photosOf(cur.id)) await del("photos", p.id); await del("crs", cur.id); cur = null; view("v-home"); });
+});
+$("#comment").addEventListener("input", e => { cur.comment = e.target.value; saveSoon(); });
+$("#c-ok").addEventListener("change", e => { cur.contact.ok = e.target.checked;
+  if (e.target.checked && cur.itv && cur.itv.client && !cur.contact.tel) { cur.contact.tel = fmtTel(cur.itv.client); $("#c-tel").value = cur.contact.tel; } $("#c-fields").hidden = !e.target.checked; saveSoon(); });
+[["c-nom", "nom"], ["c-qual", "qual"], ["c-tel", "tel"], ["c-mail", "mail"], ["c-note", "note"]].forEach(([id, k]) => $("#" + id).addEventListener("input", e => { cur.contact[k] = e.target.value; saveSoon(); }));
+$("#photos").addEventListener("click", async e => {
+  if (e.target.closest("#b-shot")) return openCam();
+  if (e.target.closest("#b-gal")) return $("#gal-in").click();
+  const card = e.target.closest("[data-p]"); if (!card) return;
+  if (e.target.hasAttribute("data-zoom")) { const p = await get("photos", card.dataset.p); $("#zoom-img").src = URL.createObjectURL(p.blob); $("#zoom").classList.add("on"); }
+  if (e.target.hasAttribute("data-del")) dialog(`<h3>Supprimer cette photo ?</h3><div class="acts"><button class="btn red" data-act="yes">Supprimer</button><button class="btn ghost" data-close>Annuler</button></div>`, async a => { if (a === "yes") { await del("photos", card.dataset.p); saveCur(); renderPhotos(); } });
+});
+let noteT = {};
+$("#photos").addEventListener("input", e => {
+  if (!e.target.hasAttribute("data-note")) return; const id = e.target.closest("[data-p]").dataset.p, v = e.target.value;
+  clearTimeout(noteT[id]); noteT[id] = setTimeout(async () => { const p = await get("photos", id); if (p) { p.note = v; await put("photos", p); saveCur(); } }, 400);
+});
+$("#zoom").onclick = () => { URL.revokeObjectURL($("#zoom-img").src); $("#zoom").classList.remove("on"); };
+$("#b-shot2").onclick = openCam;
+$("#gal-in").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; importFiles(f); });
+$("#b-send").onclick = sendFlow;
+$("#b-camclose").onclick = closeCam;
+$("#b-shutter").onclick = capture;
+$("#b-flip").onclick = () => { facing = facing === "environment" ? "user" : "environment"; startStream(); };
+$("#b-keep").onclick = () => keep(false);
+$("#b-keepdone").onclick = () => keep(true);
+$("#b-retake").onclick = retake;
+$("#r-note").addEventListener("keydown", e => { if (e.key === "Enter") keep(false); });
+window.addEventListener("online", () => { renderHome(); sendQueue(); });
+window.addEventListener("offline", renderHome);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) sendQueue(); });
+
+/* ---------- démarrage ---------- */
+(async () => {
+  if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+  await initAuth();
+  await renderHome();
+  await loadDossiers();
+  await loadPlannings();
+  sendQueue();
+})();
+})();

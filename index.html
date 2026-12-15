@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#e4002b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="CR Piquetage">
+<title>CR Piquetage</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100,400;100,600;112,800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#fff;--ink:#0e0e0e;--mut:#6b6b6b;--line:#e3e3e3;--soft:#f4f4f4;--red:#e4002b;--ok:#0a7d3b;--warn:#b86e00;
+ --st:env(safe-area-inset-top);--sb:env(safe-area-inset-bottom);color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e0e0e;--ink:#f2f2f2;--mut:#9a9a9a;--line:#2a2a2a;--soft:#1a1a1a;--ok:#3ccf7a;--warn:#f0a63a;color-scheme:dark}}
+[hidden]{display:none!important}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3{font-stretch:112%;font-weight:800;line-height:1.05;margin:0}
+button,input,textarea,select{font:inherit;color:inherit}
+input,textarea,select{width:100%;font-size:16px;padding:12px;border:1.5px solid var(--line);border-radius:6px;background:var(--bg)}
+textarea{min-height:96px;resize:vertical}
+input:focus,textarea:focus,select:focus,button:focus-visible{outline:3px solid var(--red);outline-offset:1px}
+label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 18px;border-radius:6px;border:0;background:var(--ink);color:var(--bg);font-weight:600;cursor:pointer}
+.btn.red{background:var(--red);color:#fff}.btn.ghost{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+.btn.wide{width:100%}.btn:disabled{opacity:.45}
+.view{display:none;min-height:100dvh}.view.on{display:block}
+.bar{position:sticky;top:0;z-index:5;background:var(--bg);border-top:6px solid var(--red);padding:calc(var(--st) + 10px) 16px 10px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line)}
+.bar h1{font-size:22px;flex:1}.bar .ico{width:44px;height:44px;border:0;background:var(--soft);border-radius:6px;font-size:20px;cursor:pointer}
+.wrap{max-width:720px;margin:0 auto;padding:16px 16px calc(var(--sb) + 110px)}
+.pill{display:inline-block;font-size:13px;font-weight:600;padding:3px 9px;border-radius:99px;background:var(--soft)}
+.pill.ok{color:var(--ok)}.pill.warn{color:var(--warn)}.pill.red{color:var(--red)}
+.mut{color:var(--mut);font-size:14px}
+.sec{margin-top:26px}.sec h2{font-size:18px;border-top:3px solid var(--ink);padding-top:10px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.foot{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--bg);border-top:1px solid var(--line);padding:10px 16px calc(var(--sb) + 10px);display:flex;gap:10px}
+.foot .btn{flex:1}
+.toast{position:fixed;left:50%;bottom:calc(var(--sb) + 90px);transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:8px;z-index:50;max-width:92vw;font-weight:600;display:none}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<!-- ===== ACCUEIL : choix du dossier ===== -->
+<style>
+.who{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.dl{list-style:none;margin:0;padding:0}
+.dl li{display:flex;align-items:center;gap:12px;padding:14px 4px;border-bottom:1px solid var(--line);cursor:pointer;min-height:56px}
+.dl li:active{background:var(--soft)}
+.dl .n{font-weight:600;flex:1;overflow-wrap:anywhere}.dl .d{font-size:13px;color:var(--mut);white-space:nowrap}
+.dl .num{font-stretch:112%;font-weight:800;font-size:22px;color:var(--red);width:2.2em;text-align:center}
+.empty{padding:20px 0;color:var(--mut)}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 10px}
+.chip{min-height:40px;padding:0 14px;border-radius:99px;border:1.5px solid var(--line);background:var(--bg);font-weight:600;cursor:pointer}
+.chip.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.itv{list-style:none;margin:0;padding:0}
+.card-i{display:grid;grid-template-columns:4.6em minmax(0,1fr);gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}
+.card-i .tm{font-stretch:112%;font-weight:800;font-size:26px;line-height:1;color:var(--red);padding-top:2px}
+.card-i .rf{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:2px}
+.cm{font-style:italic;color:var(--warn);margin-top:2px}
+.ac{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}.ac .btn{min-height:44px;padding:0 12px;font-size:15px}
+.sw.small{padding:8px 10px;font-size:14px;margin-bottom:8px}.sw.small input{width:22px;height:22px}
+#cr-itv{margin-top:12px;padding:12px;border-left:5px solid var(--red);background:var(--soft);border-radius:0 6px 6px 0}
+.demo{background:var(--red);color:#fff;padding:10px 14px;border-radius:6px;font-weight:600;font-size:14px;margin-bottom:12px}
+</style>
+<section class="view on" id="v-home">
+  <header class="bar"><h1>CR Piquetage</h1><button class="ico" id="b-settings" aria-label="Réglages">⚙</button></header>
+  <div class="wrap">
+    <div id="demo-banner" class="demo" hidden>Mode démo : dossiers fictifs, rien n'est envoyé à SharePoint. Renseignez config.js pour brancher vos dossiers.</div>
+    <div class="who"><span id="net" class="pill">…</span><span id="user" class="pill">Non connecté</span><button class="btn ghost" id="b-login" hidden>Se connecter (Microsoft 365)</button></div>
+
+    <div class="sec" id="day-sec">
+      <h2><span id="day-title">Ma journée</span> <button class="btn ghost" id="b-planref" style="min-height:40px;font-size:14px">Actualiser</button></h2>
+      <div class="chips" id="day-chips"></div>
+      <ol class="itv" id="itv"></ol>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px"><a class="btn red" id="route" target="_blank" rel="noopener" hidden>Itinéraire de la journée</a><button class="btn ghost" id="b-paste">Coller un planning</button></div>
+    </div>
+
+    <div class="sec" id="pending-sec" hidden>
+      <h2>À envoyer <span class="pill red" id="pending-n"></span></h2>
+      <ul class="dl" id="pending"></ul>
+      <button class="btn red wide" id="b-sendall" style="margin-top:10px">Tout envoyer</button>
+    </div>
+
+    <div class="sec">
+      <h2>Mes CR en cours</h2>
+      <ul class="dl" id="drafts"></ul>
+    </div>
+
+    <div class="sec">
+      <h2>Autres dossiers <button class="btn ghost" id="b-refresh" style="min-height:40px;font-size:14px">Actualiser</button></h2>
+      <input id="q" type="search" placeholder="Rechercher un n° de dossier, une commune…" autocomplete="off">
+      <ul class="dl" id="dossiers"></ul>
+      <button class="btn ghost wide" id="b-manual" style="margin-top:12px">Dossier absent de la liste</button>
+    </div>
+  </div>
+</section>
+
+<!-- ===== COMPTE RENDU ===== -->
+<style>
+.head-dossier{font-size:28px;overflow-wrap:anywhere;margin:4px 0 4px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.ph{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--soft);display:flex;flex-direction:column}
+.ph img{width:100%;aspect-ratio:4/3;object-fit:cover;display:block;cursor:zoom-in}
+.ph .meta{font-size:12px;padding:6px 8px 0;color:var(--mut);line-height:1.35}
+.ph .meta b{color:var(--ink)}
+.ph textarea{border:0;border-top:1px solid var(--line);border-radius:0;min-height:64px;font-size:16px;padding:8px;background:var(--bg);margin-top:6px}
+.ph .row{display:flex;justify-content:space-between;align-items:center;padding:0 4px 0 8px}
+.ph .x{border:0;background:none;color:var(--red);font-weight:600;min-height:40px;cursor:pointer}
+.shot{display:flex;align-items:center;justify-content:center;aspect-ratio:4/3;border:2px dashed var(--red);border-radius:8px;color:var(--red);font-weight:800;font-stretch:112%;font-size:18px;background:transparent;cursor:pointer;flex-direction:column;gap:4px}
+.shot span{font-size:40px;line-height:1}
+.shot.gal{border-color:var(--mut);color:var(--ink)}
+.sw{display:flex;align-items:center;gap:12px;padding:12px;border:1.5px solid var(--line);border-radius:6px;cursor:pointer;font-weight:600}
+.sw input{width:26px;height:26px;accent-color:var(--red)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 12px}
+@media(max-width:420px){.two{grid-template-columns:minmax(0,1fr)}}
+.status{margin-top:8px}
+</style>
+<section class="view" id="v-cr">
+  <header class="bar"><button class="ico" id="b-back" aria-label="Retour">←</button><h1>Compte rendu</h1><button class="ico" id="b-more" aria-label="Plus d'actions">⋯</button></header>
+  <div class="wrap">
+    <div class="mut">Dossier</div>
+    <h2 class="head-dossier" id="cr-dossier"></h2>
+    <div class="mut" id="cr-sub"></div>
+    <div class="status" id="cr-status"></div>
+    <div id="cr-itv" hidden></div>
+
+    <div class="sec">
+      <h2>Photos <span class="pill" id="ph-n">0</span></h2>
+      <div class="grid" id="photos"></div>
+      <input type="file" id="gal-in" accept="image/*" multiple hidden>
+      <p class="mut">Photo prise dans l'appli : position GPS, date et heure exactes incrustées. Photo de la galerie : la date et le GPS de la photo sont repris s'ils existent ; sinon, l'appli indique la position au moment de l'ajout. Ces photos sont marquées « galerie ».</p>
+    </div>
+
+    <div class="sec">
+      <h2>Commentaire détaillé</h2>
+      <textarea id="comment" rows="7" placeholder="Déroulement du piquetage, appuis relevés, difficultés d'accès, réserves, travaux à prévoir…"></textarea>
+    </div>
+
+    <div class="sec">
+      <h2>Contact client</h2>
+      <label class="sw"><input type="checkbox" id="c-ok"> Contact client récupéré</label>
+      <div id="c-fields" hidden>
+        <div class="two">
+          <div><label for="c-nom">Nom</label><input id="c-nom" autocomplete="off"></div>
+          <div><label for="c-qual">Qualité</label><select id="c-qual"><option value="">—</option><option>Propriétaire</option><option>Locataire</option><option>Gardien / syndic</option><option>Mairie</option><option>Entreprise</option><option>Autre</option></select></div>
+          <div><label for="c-tel">Téléphone</label><input id="c-tel" type="tel" inputmode="tel" autocomplete="off"></div>
+          <div><label for="c-mail">E-mail</label><input id="c-mail" type="email" inputmode="email" autocomplete="off"></div>
+        </div>
+        <label for="c-note">Remarque sur le contact</label>
+        <input id="c-note" placeholder="Disponibilités, accord de passage, code portail…">
+      </div>
+    </div>
+  </div>
+  <div class="foot">
+    <button class="btn ghost" id="b-shot2">📷 Photo</button>
+    <button class="btn red" id="b-send">Envoyer au dossier</button>
+  </div>
+</section>
+
+<!-- ===== CAMÉRA ===== -->
+<style>
+#v-cam{background:#000;color:#fff;position:fixed;inset:0;z-index:20}
+#v-cam.on{display:flex;flex-direction:column}
+.cam-top{padding:calc(var(--st) + 10px) 12px 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cam-top .pill{background:rgba(255,255,255,.14);color:#fff}
+.cam-top .pill.ok{background:#0a7d3b}.cam-top .pill.warn{background:#b86e00}.cam-top .pill.red{background:#e4002b}
+.cam-box{flex:1;position:relative;overflow:hidden}
+.cam-box video,.cam-box img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.cam-ov{position:absolute;left:0;right:0;bottom:0;background:rgba(0,0,0,.55);font-size:13px;padding:6px 10px;line-height:1.35;pointer-events:none}
+.cam-bot{padding:14px 16px calc(var(--sb) + 14px);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.shutter{width:78px;height:78px;border-radius:50%;border:5px solid #fff;background:var(--red);cursor:pointer;flex:none}
+.shutter:active{transform:scale(.94)}
+.cam-bot .btn{background:rgba(255,255,255,.14);color:#fff;min-width:96px}
+.cnt{min-width:96px;text-align:center;font-weight:800;font-stretch:112%;font-size:20px}
+.review{display:none;flex-direction:column;gap:10px;padding:12px 16px calc(var(--sb) + 14px);background:#111}
+.review.on{display:flex}
+.review input{background:#000;color:#fff;border-color:#444}
+.review .r{display:flex;gap:10px}.review .r .btn{flex:1}
+.review .btn.ghost{color:#fff;border-color:#444}
+.cam-err{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:24px;line-height:1.5}
+</style>
+<section class="view" id="v-cam" aria-label="Appareil photo">
+  <div class="cam-top"><span class="pill" id="gps">GPS : recherche…</span><span class="pill" id="clock"></span><span style="flex:1"></span><button class="btn" id="b-camclose" style="min-height:40px;background:rgba(255,255,255,.14);color:#fff">Fermer</button></div>
+  <div class="cam-box">
+    <video id="video" playsinline autoplay muted></video>
+    <img id="preview" alt="Photo prise" hidden>
+    <div class="cam-ov" id="ov"></div>
+    <div class="cam-err" id="cam-err"></div>
+  </div>
+  <div class="cam-bot" id="cam-bot">
+    <button class="btn" id="b-flip">↺ Caméra</button>
+    <button class="shutter" id="b-shutter" aria-label="Prendre la photo"></button>
+    <div class="cnt" id="cam-n">0</div>
+  </div>
+  <div class="review" id="review">
+    <input id="r-note" placeholder="Note pour cette photo (ex : appui A12 bois 8 m, à remplacer)" enterkeyhint="done">
+    <div class="r"><button class="btn ghost" id="b-retake">Reprendre</button><button class="btn red" id="b-keep">Valider · suivante</button></div>
+    <button class="btn" id="b-keepdone" style="background:#fff;color:#000">Valider et terminer</button>
+  </div>
+</section>
+
+<!-- ===== RÉGLAGES ===== -->
+<section class="view" id="v-set">
+  <header class="bar"><button class="ico" id="b-setback" aria-label="Retour">←</button><h1>Réglages</h1></header>
+  <div class="wrap">
+    <p class="mut">Ces valeurs viennent de config.js. Les modifier ici ne change que ce téléphone.</p>
+    <div id="set-form"></div>
+    <div style="display:flex;gap:10px;margin-top:18px;flex-wrap:wrap">
+      <button class="btn red" id="b-setsave">Enregistrer</button>
+      <button class="btn ghost" id="b-setreset">Revenir à config.js</button>
+      <button class="btn ghost" id="b-test">Tester la connexion</button>
+    </div>
+    <p class="mut" id="set-msg"></p>
+    <div class="sec"><h2>Compte</h2><button class="btn ghost" id="b-logout">Se déconnecter</button></div>
+    <div class="sec"><h2>Stockage du téléphone</h2><p class="mut" id="storage"></p><button class="btn ghost" id="b-purge">Supprimer les CR déjà envoyés</button></div>
+  </div>
+</section>
+
+<!-- ===== Fenêtres ===== -->
+<style>
+.dlg{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.55);display:none;align-items:flex-end;justify-content:center}
+.dlg.on{display:flex}
+.dlg .card{background:var(--bg);width:100%;max-width:560px;border-radius:14px 14px 0 0;padding:20px 16px calc(var(--sb) + 16px);max-height:90dvh;overflow:auto}
+.dlg h3{font-size:22px;margin-bottom:8px}
+.dlg .acts{display:flex;flex-direction:column;gap:10px;margin-top:16px}
+.prog{height:10px;background:var(--soft);border-radius:99px;overflow:hidden;margin-top:12px}.prog i{display:block;height:100%;width:0;background:var(--red)}
+.zoom{position:fixed;inset:0;background:#000;z-index:45;display:none;align-items:center;justify-content:center}
+.zoom.on{display:flex}.zoom img{max-width:100%;max-height:100%}
+</style>
+<div class="dlg" id="dlg"><div class="card" id="dlg-card"></div></div>
+<div class="zoom" id="zoom"><img id="zoom-img" alt="Photo en grand"></div>
+<div class="toast" id="toast"></div>
+
+<script src="config.js"></script>
+<script src="lib/piexif.js"></script>
+<script src="lib/jspdf.umd.min.js"></script>
+<script src="lib/msal-browser.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
