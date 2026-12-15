@@ -130,6 +130,7 @@ label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
     <div class="mut" id="cr-sub"></div>
     <div class="status" id="cr-status"></div>
     <div id="cr-itv" hidden></div>
+    <button class="btn ghost wide" id="b-docs" style="margin-top:12px">📁 Documents du dossier</button>
 
     <div class="sec">
       <h2>Photos <span class="pill" id="ph-n">0</span></h2>
@@ -203,6 +204,28 @@ label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
     <input id="r-note" placeholder="Note pour cette photo (ex : appui A12 bois 8 m, à remplacer)" enterkeyhint="done">
     <div class="r"><button class="btn ghost" id="b-retake">Reprendre</button><button class="btn red" id="b-keep">Valider · suivante</button></div>
     <button class="btn" id="b-keepdone" style="background:#fff;color:#000">Valider et terminer</button>
+  </div>
+</section>
+
+<!-- ===== DOCUMENTS DU DOSSIER ===== -->
+<style>
+#docs-path{font-size:15px;margin-bottom:8px;overflow-wrap:anywhere}
+.crumb{border:0;background:none;color:var(--red);font:inherit;font-weight:600;padding:6px 0;cursor:pointer;min-height:36px}
+.doc{display:flex;align-items:center;gap:12px;padding:12px 2px;border-bottom:1px solid var(--line);min-height:60px}
+.doc[data-folder]{cursor:pointer}.doc[data-folder]:active{background:var(--soft)}
+.doc .ic{flex:none;width:48px;height:48px;border-radius:6px;background:var(--soft);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;object-fit:cover;color:var(--mut)}
+.doc .ic.fold{background:var(--red)}
+.doc .n{flex:1;overflow-wrap:anywhere;font-weight:600}.doc .n .mut{font-weight:400}
+.doc .d{font-size:24px;color:var(--mut)}
+.doc .da{display:flex;flex-direction:column;align-items:flex-end;gap:4px}.doc .da .btn{min-height:40px;font-size:14px;padding:0 12px}
+.doc .lk{font-size:13px;color:var(--mut)}
+</style>
+<section class="view" id="v-docs">
+  <header class="bar"><button class="ico" id="b-docsback" aria-label="Retour">←</button><h1>Documents</h1></header>
+  <div class="wrap">
+    <div id="docs-path"></div>
+    <ul class="dl" id="docs"></ul>
+    <p class="mut">Lecture seule, avec du réseau. « Ouvrir » affiche le fichier sur le téléphone ; « SharePoint » l'ouvre dans SharePoint.</p>
   </div>
 </section>
 

@@ -425,7 +425,7 @@ async function capture() {
     }
     url = piexif.insert(piexif.dump(z), url);
   } catch (e) { console.warn("EXIF", e); }
-  const blob = await (await fetch(url)).blob();
+  const blob = dataURLtoBlob(url);
   const t = document.createElement("canvas"), tk = 480 / Math.max(w, h); t.width = Math.round(w * tk); t.height = Math.round(h * tk);
   t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
   pending = { id: uid(), crId: cur.id, blob, thumb: t.toDataURL("image/jpeg", .7), takenAt: isoLocal(d), lat: P ? P.lat : null, lon: P ? P.lon : null, acc: P ? P.acc : null, alt: P ? P.alt : null, w, h, note: "" };
@@ -456,18 +456,38 @@ function exifInfo(dataUrl) {
     return { date, lat, lon };
   } catch { return { date: null, lat: null, lon: null }; }
 }
+function dataURLtoBlob(u) {
+  const i = u.indexOf(","), bin = atob(u.slice(i + 1)), a = new Uint8Array(bin.length);
+  for (let k = 0; k < bin.length; k++) a[k] = bin.charCodeAt(k);
+  return new Blob([a], { type: (u.slice(5, i).split(";")[0]) || "image/jpeg" });
+}
+async function decodeImage(f) {
+  const u = URL.createObjectURL(f);
+  try { const im = new Image(); im.decoding = "async"; im.src = u; if (im.decode) await im.decode(); else await new Promise((r, j) => { im.onload = r; im.onerror = j; }); return im; }
+  catch (e) { try { return await createImageBitmap(f); } catch { throw new Error("format d'image non lu (" + (f.type || "inconnu") + ")"); } }
+  finally { setTimeout(() => URL.revokeObjectURL(u), 60000); }
+}
+async function readExif(f) {
+  try {
+    const buf = new Uint8Array(await f.slice(0, 262144).arrayBuffer());
+    if (buf[0] !== 0xFF || buf[1] !== 0xD8) return { date: null, lat: null, lon: null };
+    let bin = ""; for (let k = 0; k < buf.length; k += 8192) bin += String.fromCharCode.apply(null, buf.subarray(k, k + 8192));
+    return exifInfo(bin);
+  } catch { return { date: null, lat: null, lon: null }; }
+}
 const fileToDataURL = f => new Promise((r, j) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.onerror = j; fr.readAsDataURL(f); });
 function hereNow() { return new Promise(res => { if (!navigator.geolocation) return res(null);
   navigator.geolocation.getCurrentPosition(p => res({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude }), () => res(null), { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }); }); }
 async function importFiles(files) {
   if (!files.length) return;
   toast(`Ajout de ${files.length} photo(s)…`, 6000);
-  const here = await hereNow(); let n = 0, noGps = 0;
+  const here = await hereNow(); let n = 0, noGps = 0; const errs = [];
   for (const f of files) {
     try {
-      const url = await fileToDataURL(f), ex = /jpe?g/i.test(f.type) || /^data:image\/jpe?g/.test(url) ? exifInfo(url) : { date: null, lat: null, lon: null };
-      const bmp = await createImageBitmap(f, { imageOrientation: "from-image" }).catch(() => loadImg(url));
-      let w = bmp.width, h = bmp.height; const k = Math.min(1, CFG.maxPhotoSide / Math.max(w, h)); w = Math.round(w * k); h = Math.round(h * k);
+      const ex = await readExif(f);
+      const bmp = await decodeImage(f);
+      let w = bmp.naturalWidth || bmp.width, h = bmp.naturalHeight || bmp.height;
+      if (!w || !h) throw new Error("image vide"); const k = Math.min(1, CFG.maxPhotoSide / Math.max(w, h)); w = Math.round(w * k); h = Math.round(h * k);
       const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d"); x.drawImage(bmp, 0, 0, w, h);
       const taken = ex.date || (f.lastModified ? new Date(f.lastModified) : new Date());
       const gps = ex.lat != null ? { lat: ex.lat, lon: ex.lon, acc: null, src: "photo" } : here ? { ...here, src: "ajout" } : null;
@@ -489,14 +509,16 @@ async function importFiles(files) {
         if (gps) { z.GPS[piexif.GPSIFD.GPSVersionID] = [2, 3, 0, 0]; z.GPS[piexif.GPSIFD.GPSLatitudeRef] = gps.lat >= 0 ? "N" : "S"; z.GPS[piexif.GPSIFD.GPSLatitude] = dms(gps.lat); z.GPS[piexif.GPSIFD.GPSLongitudeRef] = gps.lon >= 0 ? "E" : "W"; z.GPS[piexif.GPSIFD.GPSLongitude] = dms(gps.lon); }
         out = piexif.insert(piexif.dump(z), out);
       } catch (e) { console.warn(e); }
-      const blob = await (await fetch(out)).blob();
+      const blob = dataURLtoBlob(out);
       const t = document.createElement("canvas"), tk = 480 / Math.max(w, h); t.width = Math.round(w * tk); t.height = Math.round(h * tk); t.getContext("2d").drawImage(c, 0, 0, t.width, t.height);
-      await put("photos", { id: uid(), crId: cur.id, blob, thumb: t.toDataURL("image/jpeg", .7), takenAt: isoLocal(taken), lat: gps ? gps.lat : null, lon: gps ? gps.lon : null, acc: gps ? gps.acc : null, alt: gps && gps.alt != null ? gps.alt : null, w, h, note: "", source: "galerie", gpsSource: gps ? gps.src : null, dateSource: ex.date ? "exif" : "fichier", importedAt: isoLocal(new Date()) });
+      const thumb = t.toDataURL("image/jpeg", .7); c.width = c.height = 0; t.width = t.height = 0; if (bmp.close) bmp.close();
+      await put("photos", { id: uid(), crId: cur.id, blob, thumb, takenAt: isoLocal(taken), lat: gps ? gps.lat : null, lon: gps ? gps.lon : null, acc: gps ? gps.acc : null, alt: gps && gps.alt != null ? gps.alt : null, w, h, note: "", source: "galerie", gpsSource: gps ? gps.src : null, dateSource: ex.date ? "exif" : "fichier", importedAt: isoLocal(new Date()) });
       n++;
-    } catch (e) { console.warn("import", e); }
+    } catch (e) { console.warn("import", e); errs.push(`${f.name || "photo"} : ${e && e.message || e}`); }
   }
   await saveCur(); renderPhotos();
-  toast(`${n} photo(s) ajoutée(s)${noGps ? ` · ${noGps} sans position GPS` : ""}`, 4000);
+  if (errs.length) dialog(`<h3>${n} photo(s) ajoutée(s), ${errs.length} en échec</h3><p class="mut">Envoyez une capture de ce message au support :</p><p style="font-size:14px;overflow-wrap:anywhere">${errs.slice(0, 5).map(esc).join("<br>")}</p><p class="mut">${esc(navigator.userAgent)}</p><div class="acts"><button class="btn red" data-close>OK</button></div>`);
+  else toast(`${n} photo(s) ajoutée(s)${noGps ? ` · ${noGps} sans position GPS` : ""}`, 4000);
 }
 
 /* ---------- PDF du compte rendu ---------- */
@@ -530,6 +552,41 @@ async function buildPDF(cr, ps) {
   return doc.output("blob");
 }
 
+
+/* ---------- documents du dossier SharePoint ---------- */
+let docStack = [];
+const fmtSize = b => b == null ? "" : b < 1024 ? b + " o" : b < 1048576 ? Math.round(b / 1024) + " Ko" : (b / 1048576).toFixed(1) + " Mo";
+const extOf = n => { const m = String(n).match(/\.([a-z0-9]{1,5})$/i); return m ? m[1].toUpperCase() : "FICHIER"; };
+async function openDocs() {
+  if (DEMO()) return toast("Mode démo : pas d'accès aux documents SharePoint");
+  if (!account) return login();
+  if (!navigator.onLine) return toast("Pas de réseau : les documents ne sont pas disponibles hors ligne", 3500);
+  view("v-docs"); $("#docs-path").textContent = cur.dossier.name; $("#docs").innerHTML = `<li class="empty">Recherche du dossier…</li>`;
+  try { await resolveDossier(cur, false); } catch (e) { $("#docs").innerHTML = `<li class="empty">${esc(e.message)}</li>`; return; }
+  if (!cur.dossier.id) { $("#docs").innerHTML = `<li class="empty">Le dossier « ${esc(cur.dossier.name)} » n'existe pas encore dans SharePoint (${esc(CFG.rootFolder)}). Il sera créé au premier envoi de CR.</li>`; return; }
+  await put("crs", cur);
+  docStack = [{ id: cur.dossier.id, name: cur.dossier.name, driveId: cur.dossier.driveId || null }];
+  listDocs();
+}
+async function listDocs() {
+  const top = docStack[docStack.length - 1], D = top.driveId || await drive();
+  $("#docs-path").innerHTML = docStack.map((x, i) => i < docStack.length - 1 ? `<button class="crumb" data-up="${i}">${esc(x.name)}</button>` : `<b>${esc(x.name)}</b>`).join(" / ");
+  $("#docs").innerHTML = `<li class="empty">Chargement…</li>`;
+  try {
+    let url = `/drives/${D}/items/${top.id}/children?$top=200&$expand=thumbnails`, items = [];
+    while (url) { const r = await graph(url); items.push(...r.value); url = r["@odata.nextLink"]; }
+    items.sort((a, b) => (!!b.folder - !!a.folder) || a.name.localeCompare(b.name, "fr", { numeric: true }));
+    $("#docs").innerHTML = items.length ? items.map(x => {
+      const th = x.thumbnails && x.thumbnails[0] && x.thumbnails[0].small && x.thumbnails[0].small.url;
+      const meta = `${x.lastModifiedDateTime ? fmtDate(new Date(x.lastModifiedDateTime)) : ""}${x.folder ? ` · ${x.folder.childCount} élément(s)` : x.size != null ? " · " + fmtSize(x.size) : ""}`;
+      if (x.folder) return `<li class="doc" data-folder="${esc(x.id)}" data-name="${esc(x.name)}"><span class="ic fold"></span><span class="n">${esc(x.name)}<br><span class="mut">${esc(meta)}</span></span><span class="d">›</span></li>`;
+      const dl = x["@microsoft.graph.downloadUrl"];
+      return `<li class="doc file">${th ? `<img class="ic" src="${esc(th)}" alt="">` : `<span class="ic">${esc(extOf(x.name))}</span>`}<span class="n">${esc(x.name)}<br><span class="mut">${esc(meta)}</span></span>
+        <span class="da">${dl ? `<a class="btn ghost" href="${esc(dl)}" target="_blank" rel="noopener">Ouvrir</a>` : ""}${x.webUrl ? `<a class="lk" href="${esc(x.webUrl)}" target="_blank" rel="noopener">SharePoint</a>` : ""}</span></li>`;
+    }).join("") : `<li class="empty">Ce dossier est vide.</li>`;
+  } catch (e) { $("#docs").innerHTML = `<li class="empty">Impossible de lire le dossier : ${esc(e.message)}</li>`; }
+}
+
 /* ---------- envoi au dossier SharePoint ---------- */
 let sending = false;
 function check(cr, ps) {
@@ -539,7 +596,7 @@ function check(cr, ps) {
   if (cr.contact.ok && !cr.contact.nom.trim() && !cr.contact.tel.trim()) e.push("Contact coché : indiquez au moins un nom ou un téléphone.");
   return e;
 }
-async function resolveDossier(cr) {
+async function resolveDossier(cr, create = true) {
   if (cr.dossier.id) return;
   const link = cr.dossier.link || (cr.itv && cr.itv.dossierUrl);
   if (link && /sharepoint\.com|onedrive|1drv\.ms/i.test(link)) {
@@ -549,10 +606,12 @@ async function resolveDossier(cr) {
       cr.dossier.id = x.folder ? x.id : x.parentReference.id; cr.dossier.driveId = x.parentReference.driveId; cr.dossier.webUrl = x.webUrl; return;
     } catch (e) { console.warn("lien dossier", e); }
   }
-  const ref = (cr.itv && cr.itv.ref) || cr.dossier.name;
-  let list = dossiers; try { list = await listDossiers(); } catch {}
-  const f = list.find(d => ascii(d.name).toUpperCase().includes(ascii(ref).toUpperCase()));
-  if (f) { cr.dossier.id = f.id; return; }
+  const ref = ascii((cr.itv && cr.itv.ref) || cr.dossier.name).toUpperCase();
+  const hit = l => l.find(d => ascii(d.name).toUpperCase().includes(ref));
+  let f = hit(dossiers);
+  if (!f) { try { dossiers = await listDossiers(); await put("kv", { at: Date.now(), list: dossiers }, "dossiers"); } catch {} f = hit(dossiers); }
+  if (f) { cr.dossier.id = f.id; cr.dossier.webUrl = cr.dossier.webUrl || f.webUrl; return; }
+  if (!create) return;
   const D = await drive(), root = await graph(`/drives/${D}/root:/${encPath(CFG.rootFolder)}`);
   cr.dossier.id = (await childFolder(root.id, safeName(cr.dossier.name), "fail", D)).id;
 }
@@ -695,6 +754,10 @@ $("#photos").addEventListener("input", e => {
 });
 $("#zoom").onclick = () => { URL.revokeObjectURL($("#zoom-img").src); $("#zoom").classList.remove("on"); };
 $("#b-shot2").onclick = openCam;
+$("#b-docs").onclick = openDocs;
+$("#b-docsback").onclick = () => { if (docStack.length > 1) { docStack.pop(); listDocs(); } else view("v-cr"); };
+$("#docs").addEventListener("click", e => { const li = e.target.closest("[data-folder]"); if (li) { docStack.push({ id: li.dataset.folder, name: li.dataset.name, driveId: docStack[0].driveId }); listDocs(); } });
+$("#docs-path").addEventListener("click", e => { const b = e.target.closest("[data-up]"); if (b) { docStack = docStack.slice(0, +b.dataset.up + 1); listDocs(); } });
 $("#gal-in").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; importFiles(f); });
 $("#b-send").onclick = sendFlow;
 $("#b-camclose").onclick = closeCam;
