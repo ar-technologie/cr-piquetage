@@ -409,8 +409,9 @@ function tickCam() {
   const d = new Date(); $("#clock").textContent = fmtTime(d);
   $("#ov").innerHTML = overlayLines(d).map(esc).join("<br>");
 }
-async function openCam() {
-  view("v-cam", true); shotsThisSession = 0; $("#cam-n").textContent = "0";
+async function openCam(from) {
+  camReturn = from === "v-view" ? "v-view" : "v-cr"; if (camReturn === "v-view") leaveViewer();
+  view("v-cam", true); updCamUi(); shotsThisSession = 0; $("#cam-n").textContent = "0";
   $("#review").classList.remove("on"); $("#cam-bot").style.display = ""; $("#preview").hidden = true; $("#cam-err").style.display = "none";
   if (navigator.geolocation) {
     gpsWatch = navigator.geolocation.watchPosition(p => { pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude, at: Date.now(), gpsAt: p.timestamp }; },
@@ -424,23 +425,28 @@ async function startStream() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
-    $("#video").srcObject = stream; await $("#video").play().catch(() => {});
+    $("#video").srcObject = stream; await $("#video").play().catch(() => {}); camCaps();
   } catch (e) { camErr("Impossible d'ouvrir l'appareil photo (" + e.name + "). Autorisez la caméra pour cette appli, et ouvrez-la en HTTPS."); }
 }
 function camErr(m) { const el = $("#cam-err"); el.textContent = m; el.style.display = "flex"; }
-function closeCam() {
+function closeCam(to) {
   clearInterval(clockT); if (gpsWatch != null) navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null;
+  setTorch(false);
   if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; pending = null;
-  view("v-cr"); renderPhotos();
+  renderPhotos();
+  if ((to || camReturn) === "v-view" && viewerDoc) showViewer(); else view("v-cr");
 }
 function dms(deg) { const a = Math.abs(deg), d = Math.floor(a), m = Math.floor((a - d) * 60), s = Math.round(((a - d) * 60 - m) * 60 * 1000); return [[d, 1], [m, 1], [s, 1000]]; }
 function exifDT(d) { return `${d.getFullYear()}:${pad(d.getMonth() + 1)}:${pad(d.getDate())} ${fmtTime(d)}`; }
 async function capture() {
   const v = $("#video"); if (!v.videoWidth) return toast("Caméra pas prête");
   const d = new Date(), lines = overlayLines(d), P = pos && (Date.now() - pos.at) < 30000 ? { ...pos } : null;
-  let w = v.videoWidth, h = v.videoHeight; const k = Math.min(1, CFG.maxPhotoSide / Math.max(w, h)); w = Math.round(w * k); h = Math.round(h * k);
+  if (flashMode === "flash") { await setTorch(true); await sleep(450); }
+  const dz = zoomCap ? 1 : digital, sw = v.videoWidth / dz, sh = v.videoHeight / dz, sx = (v.videoWidth - sw) / 2, sy = (v.videoHeight - sh) / 2;
+  let w = Math.round(sw), h = Math.round(sh); const k = Math.min(1, CFG.maxPhotoSide / Math.max(w, h)); w = Math.round(w * k); h = Math.round(h * k);
   const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d");
-  x.drawImage(v, 0, 0, w, h);
+  x.drawImage(v, sx, sy, sw, sh, 0, 0, w, h);
+  if (flashMode === "flash") setTorch(false);
   const fs = Math.max(16, Math.round(Math.min(w, h) / 30)), lh = Math.round(fs * 1.3), band = lh * lines.length + fs;
   x.fillStyle = "rgba(0,0,0,.6)"; x.fillRect(0, h - band, w, band);
   x.fillStyle = "#e4002b"; x.fillRect(0, h - band, Math.round(fs * .35), band);
@@ -561,6 +567,113 @@ async function importFiles(files) {
 }
 
 
+
+/* ---------- zoom et flash de l'appareil photo ---------- */
+let zoomCap = null, zoomVal = 1, digital = 1, torchCap = false, flashMode = "off", camReturn = "v-cr", zoomRaf = 0;
+const vtrack = () => stream && stream.getVideoTracks()[0];
+function camCaps() {
+  const tr = vtrack(); let caps = {};
+  try { caps = tr && tr.getCapabilities ? tr.getCapabilities() : {}; } catch {}
+  zoomCap = caps.zoom && caps.zoom.max > caps.zoom.min ? { min: caps.zoom.min, max: Math.min(caps.zoom.max, 10) } : null;
+  torchCap = !!caps.torch;
+  try { zoomVal = zoomCap ? (tr.getSettings().zoom || zoomCap.min) : 1; } catch { zoomVal = 1; }
+  digital = 1; $("#video").style.transform = ""; flashMode = "off"; updCamUi();
+}
+const zMin = () => zoomCap ? zoomCap.min : 1, zMax = () => zoomCap ? zoomCap.max : 4, zNow = () => zoomCap ? zoomVal : digital;
+function setZoom(z) {
+  z = Math.max(zMin(), Math.min(zMax(), z));
+  if (zoomCap) { zoomVal = z; cancelAnimationFrame(zoomRaf); zoomRaf = requestAnimationFrame(() => { const tr = vtrack(); tr && tr.applyConstraints({ advanced: [{ zoom: z }] }).catch(() => {}); }); }
+  else { digital = z; $("#video").style.transform = z > 1.01 ? `scale(${z})` : ""; }
+  updCamUi();
+}
+async function setTorch(on) { const tr = vtrack(); if (!tr || !torchCap) return; try { await tr.applyConstraints({ advanced: [{ torch: on }] }); } catch {} }
+function updCamUi() {
+  $("#zlab").textContent = "×" + zNow().toFixed(1).replace(".0", "");
+  document.querySelectorAll("#zchips [data-z]").forEach(b => b.classList.toggle("on", Math.abs(+b.dataset.z - zNow()) < 0.05));
+  const f = $("#b-flash"); f.textContent = { off: "⚡ Flash : non", flash: "⚡ Flash : auto", on: "🔦 Lampe" }[flashMode]; f.classList.toggle("on", flashMode !== "off");
+  $("#b-camplan").hidden = !viewerDoc;
+}
+async function cycleFlash() {
+  if (!torchCap) return toast(/iPhone|iPad/.test(navigator.userAgent) ? "Sur iPhone, Safari ne permet pas d'utiliser le flash dans une appli web. Utilisez l'appareil photo de l'iPhone puis « Depuis la galerie »." : "Ce téléphone ne donne pas accès au flash à cette caméra.", 5000);
+  flashMode = { off: "flash", flash: "on", on: "off" }[flashMode];
+  await setTorch(flashMode === "on"); updCamUi();
+}
+let pinch0 = null;
+function pinchStart(e) { if (e.touches.length === 2) { const [a, b] = e.touches; pinch0 = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: zNow() }; } }
+function pinchMove(e) { if (pinch0 && e.touches.length === 2) { e.preventDefault(); const [a, b] = e.touches; setZoom(pinch0.z * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / pinch0.d); } }
+function pinchEnd(e) { if (e.touches.length < 2) pinch0 = null; }
+
+/* ---------- visionneuse de plans dans l'appli ---------- */
+let viewerDoc = null, pdfLib = null, vwT = 0;
+const PDFJS = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/";
+async function loadPdfJs() {
+  if (pdfLib) return pdfLib;
+  await new Promise((r, j) => { const s = document.createElement("script"); s.src = PDFJS + "pdf.min.js"; s.onload = r; s.onerror = () => j(new Error("lecteur PDF non chargé (réseau ?)")); document.head.appendChild(s); });
+  const w = await (await fetch(PDFJS + "pdf.worker.min.js")).text();
+  window.pdfjsLib.GlobalWorkerOptions.workerPort = new Worker(URL.createObjectURL(new Blob([w], { type: "text/javascript" })));
+  return pdfLib = window.pdfjsLib;
+}
+const isPdf = n => /\.pdf$/i.test(n), isImg = n => /\.(jpe?g|png|gif|webp|heic|bmp)$/i.test(n);
+async function openViewer(item) {
+  if (viewerDoc && viewerDoc.id === item.id) return showViewer();
+  if (!isPdf(item.name) && !isImg(item.name)) {
+    return dialog(`<h3>${esc(item.name)}</h3><p>Ce type de fichier ne s'affiche pas dans l'appli. Il s'ouvre dans une autre application du téléphone (Word, Mail…).</p><div class="acts">${item.dl ? `<a class="btn red" href="${esc(item.dl)}" target="_blank" rel="noopener">Ouvrir</a>` : ""}${item.web ? `<a class="btn ghost" href="${esc(item.web)}" target="_blank" rel="noopener">Ouvrir dans SharePoint</a>` : ""}<button class="btn ghost" data-close>Fermer</button></div>`);
+  }
+  if (viewerDoc && viewerDoc.url) URL.revokeObjectURL(viewerDoc.url);
+  viewerDoc = { ...item, zoom: 1, sx: 0, sy: 0 };
+  $("#vw-title").textContent = item.name; $("#vw-ext").href = item.dl || item.web || "#";
+  $("#vw-box").innerHTML = `<p class="vw-msg">Chargement de « ${esc(item.name)} »…</p>`;
+  showViewer();
+  try {
+    const r = await fetch(item.dl); if (!r.ok) throw new Error("téléchargement impossible (" + r.status + ")");
+    const buf = await r.arrayBuffer();
+    if (isImg(item.name)) {
+      viewerDoc.url = URL.createObjectURL(new Blob([buf]));
+      $("#vw-box").innerHTML = `<div class="vw-pg"><img id="vw-img" src="${viewerDoc.url}" alt=""></div>`; viewerDoc.kind = "img";
+    } else {
+      const lib = await loadPdfJs(); viewerDoc.kind = "pdf";
+      viewerDoc.pdf = await lib.getDocument({ data: buf }).promise;
+      const n = Math.min(viewerDoc.pdf.numPages, 40);
+      $("#vw-box").innerHTML = Array.from({ length: n }, (_, i) => `<div class="vw-pg" data-pg="${i + 1}"><canvas></canvas></div>`).join("") + (viewerDoc.pdf.numPages > n ? `<p class="vw-msg">Seules les ${n} premières pages sont affichées.</p>` : "");
+      await renderPdf();
+    }
+    applyZoomCss();
+  } catch (e) { $("#vw-box").innerHTML = `<p class="vw-msg">Impossible d'afficher le fichier : ${esc(e.message)}<br><a href="${esc(item.dl || item.web || "#")}" target="_blank" rel="noopener">L'ouvrir dans une autre appli</a></p>`; }
+}
+async function renderPdf() {
+  const doc = viewerDoc; if (!doc || doc.kind !== "pdf") return;
+  const boxW = $("#vw-box").clientWidth - 16, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  for (const el of document.querySelectorAll("#vw-box [data-pg]")) {
+    if (viewerDoc !== doc) return;
+    const page = await doc.pdf.getPage(+el.dataset.pg), v1 = page.getViewport({ scale: 1 });
+    let sc = boxW / v1.width * doc.zoom * dpr; const maxArea = 14e6;
+    if (v1.width * v1.height * sc * sc > maxArea) sc = Math.sqrt(maxArea / (v1.width * v1.height));
+    const vp = page.getViewport({ scale: sc }), cv = document.createElement("canvas");
+    cv.width = Math.floor(vp.width); cv.height = Math.floor(vp.height);
+    el.style.aspectRatio = `${v1.width} / ${v1.height}`;
+    await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
+    const old = el.querySelector("canvas"); el.replaceChild(cv, old); old.width = old.height = 0;
+  }
+}
+function applyZoomCss() {
+  const boxW = $("#vw-box").clientWidth - 16, z = viewerDoc ? viewerDoc.zoom : 1;
+  document.querySelectorAll("#vw-box .vw-pg").forEach(el => el.style.width = Math.round(boxW * z) + "px");
+  $("#vw-z").textContent = Math.round(z * 100) + " %";
+}
+function setViewZoom(z, cx, cy) {
+  if (!viewerDoc) return; const box = $("#vw-box"), old = viewerDoc.zoom; z = Math.max(1, Math.min(8, z)); if (Math.abs(z - old) < 0.001) return;
+  const px = (box.scrollLeft + (cx ?? box.clientWidth / 2)) / old, py = (box.scrollTop + (cy ?? box.clientHeight / 2)) / old;
+  viewerDoc.zoom = z; applyZoomCss();
+  box.scrollLeft = px * z - (cx ?? box.clientWidth / 2); box.scrollTop = py * z - (cy ?? box.clientHeight / 2);
+  clearTimeout(vwT); vwT = setTimeout(renderPdf, 350);
+}
+function showViewer() {
+  view("v-view", true);
+  if (viewerDoc) requestAnimationFrame(() => { const b = $("#vw-box"); b.scrollLeft = viewerDoc.sx; b.scrollTop = viewerDoc.sy; });
+}
+function leaveViewer() { if (viewerDoc) { const b = $("#vw-box"); viewerDoc.sx = b.scrollLeft; viewerDoc.sy = b.scrollTop; } }
+let vPinch = null, lastTap = 0;
+
 /* ---------- vidéos importées depuis la galerie ---------- */
 const isVid = p => p.kind === "video";
 const MAX_VIDEO = 300 * 1048576;
@@ -671,7 +784,7 @@ async function listDocs() {
       if (x.folder) return `<li class="doc" data-folder="${esc(x.id)}" data-name="${esc(x.name)}"><span class="ic fold"></span><span class="n">${esc(x.name)}<br><span class="mut">${esc(meta)}</span></span><span class="d">›</span></li>`;
       const dl = x["@microsoft.graph.downloadUrl"];
       return `<li class="doc file">${th ? `<img class="ic" src="${esc(th)}" alt="">` : `<span class="ic">${esc(extOf(x.name))}</span>`}<span class="n">${esc(x.name)}<br><span class="mut">${esc(meta)}</span></span>
-        <span class="da">${dl ? `<a class="btn ghost" href="${esc(dl)}" target="_blank" rel="noopener">Ouvrir</a>` : ""}${x.webUrl ? `<a class="lk" href="${esc(x.webUrl)}" target="_blank" rel="noopener">SharePoint</a>` : ""}</span></li>`;
+        <span class="da">${dl ? `<button class="btn ghost" data-open="${esc(x.id)}" data-name="${esc(x.name)}" data-dl="${esc(dl)}" data-web="${esc(x.webUrl || "")}">Ouvrir</button>` : ""}${x.webUrl ? `<a class="lk" href="${esc(x.webUrl)}" target="_blank" rel="noopener">SharePoint</a>` : ""}</span></li>`;
     }).join("") : `<li class="empty">Ce dossier est vide.</li>`;
   } catch (e) { $("#docs").innerHTML = `<li class="empty">Impossible de lire le dossier : ${esc(e.message)}</li>`; }
 }
@@ -856,7 +969,7 @@ $("#zoom").onclick = e => { const vEl = $("#zoom-vid"); if (e.target === vEl) re
 $("#b-shot2").onclick = openCam;
 $("#b-docs").onclick = openDocs;
 $("#b-docsback").onclick = () => { if (docStack.length > 1) { docStack.pop(); listDocs(); } else view("v-cr"); };
-$("#docs").addEventListener("click", e => { const li = e.target.closest("[data-folder]"); if (li) { docStack.push({ id: li.dataset.folder, name: li.dataset.name, driveId: docStack[0].driveId }); listDocs(); } });
+$("#docs").addEventListener("click", e => { const o = e.target.closest("[data-open]"); if (o) return openViewer({ id: o.dataset.open, name: o.dataset.name, dl: o.dataset.dl, web: o.dataset.web }); const li = e.target.closest("[data-folder]"); if (li) { docStack.push({ id: li.dataset.folder, name: li.dataset.name, driveId: docStack[0].driveId }); listDocs(); } });
 $("#docs-path").addEventListener("click", e => { const b = e.target.closest("[data-up]"); if (b) { docStack = docStack.slice(0, +b.dataset.up + 1); listDocs(); } });
 $("#gal-in").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; importFiles(f); });
 $("#vid-in").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; importVideos(f); });
@@ -871,7 +984,21 @@ $("#videos").addEventListener("input", e => {
   clearTimeout(noteT[id]); noteT[id] = setTimeout(async () => { const p = await getPhoto(id); if (p) { p.note = v; await savePhoto(p); saveCur(); } }, 400);
 });
 $("#b-send").onclick = sendFlow;
-$("#b-camclose").onclick = closeCam;
+$("#b-camclose").onclick = () => closeCam();
+$("#b-camplan").onclick = () => { if (pending) retake(); closeCam("v-view"); };
+$("#b-flash").onclick = cycleFlash;
+$("#zchips").addEventListener("click", e => { const b = e.target.closest("[data-z]"); if (b) setZoom(+b.dataset.z); });
+{ const cb = document.querySelector(".cam-box"); cb.addEventListener("touchstart", pinchStart, { passive: true }); cb.addEventListener("touchmove", pinchMove, { passive: false }); cb.addEventListener("touchend", pinchEnd); }
+$("#vw-close").onclick = () => { leaveViewer(); view("v-docs"); };
+$("#vw-cam").onclick = () => openCam("v-view");
+$("#vw-plus").onclick = () => setViewZoom((viewerDoc ? viewerDoc.zoom : 1) * 1.5);
+$("#vw-minus").onclick = () => setViewZoom((viewerDoc ? viewerDoc.zoom : 1) / 1.5);
+{ const vb = $("#vw-box");
+  vb.addEventListener("touchstart", e => { if (e.touches.length === 2) { const [a, b] = e.touches, r = vb.getBoundingClientRect(); vPinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: viewerDoc ? viewerDoc.zoom : 1, cx: (a.clientX + b.clientX) / 2 - r.left, cy: (a.clientY + b.clientY) / 2 - r.top }; }
+    else if (e.touches.length === 1) { const t = Date.now(); if (t - lastTap < 300) { const r = vb.getBoundingClientRect(); setViewZoom(viewerDoc && viewerDoc.zoom > 1.5 ? 1 : 2.5, e.touches[0].clientX - r.left, e.touches[0].clientY - r.top); } lastTap = t; } }, { passive: true });
+  vb.addEventListener("touchmove", e => { if (vPinch && e.touches.length === 2) { e.preventDefault(); const [a, b] = e.touches; setViewZoom(vPinch.z * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / vPinch.d, vPinch.cx, vPinch.cy); } }, { passive: false });
+  vb.addEventListener("touchend", e => { if (e.touches.length < 2) vPinch = null; });
+  window.addEventListener("resize", () => { if (viewerDoc && $("#v-view").classList.contains("on")) { applyZoomCss(); clearTimeout(vwT); vwT = setTimeout(renderPdf, 400); } }); }
 $("#b-shutter").onclick = capture;
 $("#b-flip").onclick = () => { facing = facing === "environment" ? "user" : "environment"; startStream(); };
 $("#b-keep").onclick = () => keep(false);
