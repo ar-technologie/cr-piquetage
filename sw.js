@@ -1,5 +1,5 @@
 // Service worker : l'application fonctionne sans réseau sur le terrain.
-const VERSION = "crp-v9";
+const VERSION = "crp-v10";
 const SHELL = [
   "./", "./index.html", "./app.js", "./config.js", "./manifest.webmanifest",
   "./lib/msal-browser.min.js", "./lib/piexif.js", "./lib/jspdf.umd.min.js",

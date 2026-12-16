@@ -9,7 +9,8 @@ window.CR_CONFIG = {
   spHost: "artechnologie13.sharepoint.com",          // nom d'hôte SharePoint
   sitePath: "/sites/Bureaud'tudeAR-TECHNOLOGIE",     // site « Bureau d'étude AR-TECHNOLOGIE »
   library: "DOSSIER POI",                           // bibliothèque
-  rootFolder: "BEIN",                                // dossier qui contient un sous-dossier par AGN
+  // Dossiers qui contiennent un sous-dossier par chantier (l'appli cherche dans tous)
+  rootFolders: ["BEIN", "MDM-DAX/SPI", "SPI AQ SOG", "ROD", "MEN-ROD", "OCC - LR - PRM", "QPR - CRO", "BAY", "PAU"],
 
   // Où ranger les CR dans chaque dossier chantier
   crSubfolder: "CR Piquetage",

@@ -122,10 +122,23 @@ async function drive() {
   await put("kv", { key, id: d.id }, "drive");
   return driveId = d.id;
 }
+const ROOTS = () => { const r = CFG.rootFolders || CFG.rootFolder || "BEIN"; return (Array.isArray(r) ? r : String(r).split(/[;,]/)).map(x => x.trim()).filter(Boolean); };
+const normRef = s => ascii(s).toUpperCase().replace(/[^A-Z0-9]/g, "");
+const sameDossier = (folderName, ref) => { const a = normRef(folderName), b = normRef(ref); return !!b && (a === b || a.startsWith(b) || (b.length >= 8 && a.includes(b))); };
 async function listDossiers() {
-  const d = await drive(); let url = `/drives/${d}/root:/${encPath(CFG.rootFolder)}:/children?$select=id,name,folder,lastModifiedDateTime,webUrl&$top=999`, out = [];
-  while (url) { const r = await graph(url); out.push(...r.value.filter(x => x.folder)); url = r["@odata.nextLink"]; }
-  return out.map(x => ({ id: x.id, name: x.name, modified: x.lastModifiedDateTime, webUrl: x.webUrl }));
+  const d = await drive();
+  const lists = await Promise.all(ROOTS().map(async root => {
+    let url = `/drives/${d}/root:/${encPath(root)}:/children?$select=id,name,folder,lastModifiedDateTime,webUrl&$top=999`, out = [];
+    try { while (url) { const r = await graph(url); out.push(...r.value.filter(x => x.folder)); url = r["@odata.nextLink"]; } } catch (e) { console.warn("dossier racine", root, e); }
+    return out.map(x => ({ id: x.id, name: x.name, root, modified: x.lastModifiedDateTime, webUrl: x.webUrl }));
+  }));
+  return lists.flat();
+}
+function rootFor(ref) {
+  const pre = (normRef(ref).match(/^[A-Z]+/) || [""])[0], count = {};
+  if (pre) for (const d of dossiers) if (normRef(d.name).startsWith(pre) && /\d/.test(normRef(d.name).slice(pre.length, pre.length + 1))) count[d.root] = (count[d.root] || 0) + 1;
+  const best = Object.entries(count).sort((a, b) => b[1] - a[1])[0];
+  return best ? best[0] : ROOTS()[0];
 }
 async function childFolder(parentId, name, conflict = "fail", d) {
   d = d || await drive();
@@ -166,9 +179,9 @@ async function loadDossiers(force) {
   catch (e) { toast(e.message, 5000); }
 }
 function renderDossiers() {
-  const q = ascii($("#q").value).toLowerCase().trim();
-  const list = dossiers.filter(d => !q || ascii(d.name).toLowerCase().includes(q)).sort((a, b) => (b.modified || "").localeCompare(a.modified || ""));
-  $("#dossiers").innerHTML = list.length ? list.slice(0, 200).map(d => `<li data-d="${esc(d.id)}"><span class="n">${esc(d.name)}</span><span class="d">${d.modified ? esc(fmtDate(new Date(d.modified))) : ""}</span></li>`).join("")
+  const q = ascii($("#q").value).toLowerCase().trim(), qn = normRef(q);
+  const list = dossiers.filter(d => !q || ascii(d.name).toLowerCase().includes(q) || (qn.length >= 3 && normRef(d.name).includes(qn)) || ascii(d.root || "").toLowerCase().includes(q)).sort((a, b) => (b.modified || "").localeCompare(a.modified || ""));
+  $("#dossiers").innerHTML = list.length ? list.slice(0, 200).map(d => `<li data-d="${esc(d.id)}"><span class="n">${esc(d.name)}${d.root ? `<br><span class="mut">${esc(d.root)}</span>` : ""}</span><span class="d">${d.modified ? esc(fmtDate(new Date(d.modified))) : ""}</span></li>`).join("")
     : `<li class="empty">${dossiers.length ? "Aucun dossier ne correspond." : (account ? "Aucun dossier chargé. Actualisez avec du réseau." : "Connectez-vous pour voir les dossiers.")}</li>`;
 }
 
@@ -176,7 +189,7 @@ function renderDossiers() {
 /* ---------- planning des interventions (mail « PLANNING DES INTERVENTIONS » envoyé la veille) ---------- */
 const MOIS = { janvier: 0, fevrier: 1, mars: 2, avril: 3, mai: 4, juin: 5, juillet: 6, aout: 7, septembre: 8, octobre: 9, novembre: 10, decembre: 11 };
 const LABELS = { rdv: ["rendez-vous", "rendez vous", "rdv"], adresse: ["adresse"], client: ["client", "tel client", "telephone"], commentaire: ["commentaire", "commentaires"], dossier: ["dossier"], depart: ["depart"] };
-const REF = /^([A-Z]{2,5}\d{5,})\b/;
+const REF = /^([A-Z]{1,5}(?:-[A-Z]{1,4})*-?[A-Z]{0,3}\d{4,}(?:[\/-]?[A-Z0-9]+)*)(?=\s|$)/;
 function tokens(src, html) {
   const out = [];
   if (html) {
@@ -208,18 +221,20 @@ function parsePlanning(src) {
   const full = ascii(tk.map(x => x.t).join(" ")).toLowerCase();
   const m = full.match(/(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+(\d{1,2})(?:er)?\s+([a-z]+)\s+(\d{4})/);
   const date = m && MOIS[m[2]] != null ? `${m[3]}-${pad(MOIS[m[2]] + 1)}-${pad(m[1])}` : null;
-  const items = []; let it = null, key = null, depart = [];
+  const items = []; let it = null, key = null, depart = [], inDepart = false;
   for (let i = 0; i < tk.length; i++) {
     const x = tk[i], t = x.t, r = !x.href && t.match(REF);
     if (/^total\b/i.test(t)) { key = null; continue; }
     if (/^\d{1,2}$/.test(t) && tk[i + 1] && REF.test(tk[i + 1].t)) continue;
     if (r) {
       const prev = tk[i - 1] && tk[i - 1].t;
+      inDepart = false;
       it = { ref: r[1], num: /^\d{1,2}$/.test(prev) ? +prev : items.length + 1, head: [t.slice(r[1].length).trim()], rdv: [], adresse: [], client: [], commentaire: [], dossierUrl: null, tel: null };
       items.push(it); key = "head"; continue;
     }
     const l = label(t, html);
-    if (l) { key = l.k; if (l.rest) x.t = l.rest; else { if (!x.href) continue; } }
+    if (!l && /^(point de )?depart\b/i.test(ascii(t).trim())) { inDepart = true; key = null; continue; }
+    if (l) { key = l.k; if (key === "depart") inDepart = true; if (inDepart && !it && key === "adresse") key = "depart"; if (l.rest) x.t = l.rest; else { if (!x.href) continue; } }
     if (!key) continue;
     if (key === "depart") { depart.push(x.t); continue; }
     if (!it) continue;
@@ -234,7 +249,7 @@ function parsePlanning(src) {
     let adr = a.adresse.join(" ").replace(/\s+/g, " ").trim(), lat = null, lon = null;
     const g = adr.match(/(-?\d{1,2}\.\d{3,})\s*[,;]\s*(-?\d{1,3}\.\d{3,})/);
     if (g) { lat = +g[1]; lon = +g[2]; adr = adr.replace(g[0], "").replace(/\s+/g, " ").trim(); }
-    const rv = a.rdv.join(" ").match(/(\d{1,2})\s*[h:]\s*(\d{2})?/i);
+    const rv = a.rdv.join(" ").match(/(\d{1,2})\s*[h:]+\s*(\d{2})?/i);
     const ph = (a.tel || a.client.join(" ")).match(/\+?\d[\d .-]{8,}\d/);
     return { num: a.num, ref: a.ref, code, suivi: pq, rdv: rv ? `${pad(rv[1])}:${rv[2] || "00"}` : a.rdv.join(" "), adresse: adr, lat, lon,
       client: ph ? ph[0].replace(/[ .-]/g, "") : a.client.join(" "), commentaire: a.commentaire.join(" "), dossierUrl: a.dossierUrl };
@@ -305,7 +320,7 @@ async function openIntervention(ref) {
   const p = plannings[dayShown], it = p && p.items.find(i => i.ref === ref); if (!it) return;
   const crs = (await all("crs")).filter(c => c.itv && c.itv.ref === ref).sort((a, b) => b.updatedAt - a.updatedAt);
   if (crs[0]) { cur = crs[0]; return showCR(); }
-  const known = dossiers.find(d => ascii(d.name).toUpperCase().includes(ref));
+  const known = dossiers.find(d => sameDossier(d.name, ref));
   cur = newCR(known || { id: null, name: ref, link: it.dossierUrl }, { ...it, date: dayShown });
   if (!known && it.dossierUrl) cur.dossier.link = it.dossierUrl;
   await put("crs", cur); showCR();
@@ -343,6 +358,8 @@ async function showCR() {
   view("v-cr");
   $("#cr-dossier").textContent = cur.dossier.name;
   $("#cr-sub").textContent = `Commencé le ${fmtDT(new Date(cur.createdAt))} · ${cur.author}`;
+  { const kd = cur.dossier.root ? cur.dossier : dossiers.find(d => d.id === cur.dossier.id) || dossiers.find(d => sameDossier(d.name, (cur.itv && cur.itv.ref) || cur.dossier.name));
+    if (kd && kd.root) $("#cr-sub").textContent += ` · SharePoint : ${kd.root} / ${kd.folderName || kd.name}`; }
   const st = { brouillon: ["", "Brouillon enregistré sur le téléphone"], a_envoyer: ["warn", "En attente de réseau pour l'envoi"], erreur: ["red", "Envoi échoué : " + (cur.error || "")], envoye: ["ok", "Envoyé dans SharePoint"] }[cur.status];
   $("#cr-status").innerHTML = `<span class="pill ${st[0]}">${esc(st[1])}</span>` + (cur.remote && cur.remote.webUrl ? ` <a href="${esc(cur.remote.webUrl)}" target="_blank" rel="noopener">Ouvrir le dossier</a>` : "");
   const iv = cur.itv; $("#cr-itv").hidden = !iv;
@@ -635,7 +652,7 @@ async function openDocs() {
   if (!navigator.onLine) return toast("Pas de réseau : les documents ne sont pas disponibles hors ligne", 3500);
   view("v-docs"); $("#docs-path").textContent = cur.dossier.name; $("#docs").innerHTML = `<li class="empty">Recherche du dossier…</li>`;
   try { await resolveDossier(cur, false); } catch (e) { $("#docs").innerHTML = `<li class="empty">${esc(e.message)}</li>`; return; }
-  if (!cur.dossier.id) { $("#docs").innerHTML = `<li class="empty">Le dossier « ${esc(cur.dossier.name)} » n'existe pas encore dans SharePoint (${esc(CFG.rootFolder)}). Il sera créé au premier envoi de CR.</li>`; return; }
+  if (!cur.dossier.id) { $("#docs").innerHTML = `<li class="empty">Le dossier « ${esc(cur.dossier.name)} » n'existe pas encore dans SharePoint. Il sera créé dans « ${esc(rootFor(cur.dossier.name))} » au premier envoi de CR.</li>`; return; }
   await put("crs", cur);
   docStack = [{ id: cur.dossier.id, name: cur.dossier.name, driveId: cur.dossier.driveId || null }];
   listDocs();
@@ -678,14 +695,15 @@ async function resolveDossier(cr, create = true) {
       cr.dossier.id = x.folder ? x.id : x.parentReference.id; cr.dossier.driveId = x.parentReference.driveId; cr.dossier.webUrl = x.webUrl; return;
     } catch (e) { console.warn("lien dossier", e); }
   }
-  const ref = ascii((cr.itv && cr.itv.ref) || cr.dossier.name).toUpperCase();
-  const hit = l => l.find(d => ascii(d.name).toUpperCase().includes(ref));
+  const ref = (cr.itv && cr.itv.ref) || cr.dossier.name;
+  const hit = l => l.find(d => sameDossier(d.name, ref));
   let f = hit(dossiers);
   if (!f) { try { dossiers = await listDossiers(); await put("kv", { at: Date.now(), list: dossiers }, "dossiers"); } catch {} f = hit(dossiers); }
-  if (f) { cr.dossier.id = f.id; cr.dossier.webUrl = cr.dossier.webUrl || f.webUrl; return; }
+  if (f) { cr.dossier.id = f.id; cr.dossier.root = f.root; cr.dossier.folderName = f.name; cr.dossier.webUrl = cr.dossier.webUrl || f.webUrl; return; }
   if (!create) return;
-  const D = await drive(), root = await graph(`/drives/${D}/root:/${encPath(CFG.rootFolder)}`);
-  cr.dossier.id = (await childFolder(root.id, safeName(cr.dossier.name), "fail", D)).id;
+  const where = rootFor(ref), D = await drive(), root = await graph(`/drives/${D}/root:/${encPath(where)}`);
+  const nf = await childFolder(root.id, safeName(cr.dossier.name), "fail", D);
+  cr.dossier.id = nf.id; cr.dossier.root = where; cr.dossier.folderName = nf.name; cr.dossier.created = true;
 }
 async function sendCR(cr, prog) {
   const ev = (await photosOf(cr.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
@@ -773,7 +791,7 @@ function view(id, keepScroll) {
 }
 
 /* ---------- réglages ---------- */
-const FIELDS = [["tenantId", "ID du locataire (tenant)"], ["clientId", "ID d'application (client)"], ["spHost", "Hôte SharePoint"], ["sitePath", "Chemin du site"], ["library", "Bibliothèque"], ["rootFolder", "Dossier des chantiers"], ["crSubfolder", "Sous-dossier des CR"]];
+const FIELDS = [["tenantId", "ID du locataire (tenant)"], ["clientId", "ID d'application (client)"], ["spHost", "Hôte SharePoint"], ["sitePath", "Chemin du site"], ["library", "Bibliothèque"], ["rootFolders", "Dossiers des chantiers (séparés par ;)"], ["crSubfolder", "Sous-dossier des CR"]];
 async function showSettings() {
   view("v-set");
   $("#set-form").innerHTML = FIELDS.map(([k, l]) => `<label for="s-${k}">${l}</label><input id="s-${k}" value="${esc(CFG[k])}" autocomplete="off" autocapitalize="off" spellcheck="false">`).join("");
@@ -789,7 +807,7 @@ $("#b-login").onclick = login;
 $("#b-logout").onclick = () => { if (pca && account) pca.logoutRedirect({ account }); };
 $("#b-setsave").onclick = () => { const o = {}; FIELDS.forEach(([k]) => o[k] = $("#s-" + k).value.trim()); try { localStorage.setItem("crp.cfg", JSON.stringify(o)); } catch {} del("kv", "drive"); del("kv", "dossiers"); location.reload(); };
 $("#b-setreset").onclick = () => { try { localStorage.removeItem("crp.cfg"); } catch {} del("kv", "drive"); del("kv", "dossiers"); location.reload(); };
-$("#b-test").onclick = async () => { const m = $("#set-msg"); if (DEMO()) return m.textContent = "Mode démo : renseignez d'abord l'ID d'application."; m.textContent = "Test…"; try { driveId = null; await del("kv", "drive"); await drive(); const l = await listDossiers(); m.textContent = `Connexion OK : ${l.length} dossier(s) trouvé(s) dans « ${CFG.rootFolder} ».`; } catch (e) { m.textContent = "Échec : " + e.message; } };
+$("#b-test").onclick = async () => { const m = $("#set-msg"); if (DEMO()) return m.textContent = "Mode démo : renseignez d'abord l'ID d'application."; m.textContent = "Test…"; try { driveId = null; await del("kv", "drive"); await drive(); const l = await listDossiers(); const per = {}; l.forEach(d => per[d.root] = (per[d.root] || 0) + 1); m.textContent = `Connexion OK : ${l.length} dossier(s) — ` + Object.entries(per).map(([k, v]) => `${k} : ${v}`).join(", "); } catch (e) { m.textContent = "Échec : " + e.message; } };
 $("#b-purge").onclick = () => dialog(`<h3>Supprimer les CR envoyés ?</h3><p>Les CR marqués « Envoyé » et leurs photos seront effacés de ce téléphone. Ils restent dans SharePoint.</p><div class="acts"><button class="btn red" data-act="ok">Supprimer du téléphone</button><button class="btn ghost" data-close>Annuler</button></div>`, async a => {
   if (a !== "ok") return; for (const c of (await all("crs")).filter(c => c.status === "envoye")) { for (const p of await photosOf(c.id)) await del("photos", p.id); await del("crs", c.id); } showSettings(); toast("Nettoyé"); });
 $("#q").addEventListener("input", renderDossiers);
@@ -806,7 +824,7 @@ $("#b-paste").onclick = () => dialog(`<h3>Coller le planning</h3><p class="mut">
   if (!p.items.length) return toast("Aucune intervention reconnue dans le texte collé", 4000);
   p.date = p.date || todayStr(); plannings[p.date] = { ...p, source: "collé" }; dayShown = p.date; savePlannings(); renderDay(); toast(`${p.items.length} interventions importées`); });
 document.addEventListener("input", e => { if (e.target.id === "paste") window.__paste = e.target.innerHTML; });
-$("#b-manual").onclick = () => { window.__mref = ""; dialog(`<h3>Dossier absent de la liste</h3><label for="m-ref">Référence du dossier</label><input id="m-ref" placeholder="ex : FI-2026-0450 · Commune · Rue"><p class="mut">Le dossier sera créé dans « ${esc(CFG.rootFolder)} » à l'envoi s'il n'existe pas.</p><div class="acts"><button class="btn red" data-act="ok">Commencer le CR</button><button class="btn ghost" data-close>Annuler</button></div>`, a => {
+$("#b-manual").onclick = () => { window.__mref = ""; dialog(`<h3>Dossier absent de la liste</h3><label for="m-ref">Référence du dossier</label><input id="m-ref" placeholder="ex : FI-2026-0450 · Commune · Rue"><p class="mut">S'il n'existe pas, il sera créé à l'envoi dans le dossier où sont rangées les références du même type.</p><div class="acts"><button class="btn red" data-act="ok">Commencer le CR</button><button class="btn ghost" data-close>Annuler</button></div>`, a => {
   if (a !== "ok") return; const n = (window.__mref || "").trim(); if (!n) return toast("Indiquez une référence");
   const ex = dossiers.find(d => ascii(d.name).toLowerCase() === ascii(n).toLowerCase()); openDossier(ex || { id: null, name: n }); }); };
 document.addEventListener("input", e => { if (e.target.id === "m-ref") window.__mref = e.target.value; });
