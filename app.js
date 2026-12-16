@@ -139,8 +139,13 @@ async function uploadFile(folderId, name, blob, onPart, d) {
   const CH = 320 * 1024 * 10; let res;
   for (let i = 0; i < blob.size; i += CH) {
     const part = blob.slice(i, Math.min(i + CH, blob.size));
-    const r = await fetch(s.uploadUrl, { method: "PUT", body: part, headers: { "Content-Range": `bytes ${i}-${i + part.size - 1}/${blob.size}` } });
-    if (!r.ok) throw new Error("Envoi interrompu (" + r.status + ")");
+    let r = null;
+    for (let t = 0; t < 4 && !(r && r.ok); t++) {
+      if (t) await sleep(2000 * t);
+      const ac = new AbortController(), to = setTimeout(() => ac.abort(), 120000);
+      r = await fetch(s.uploadUrl, { method: "PUT", body: part, signal: ac.signal, headers: { "Content-Range": `bytes ${i}-${i + part.size - 1}/${blob.size}` } }).catch(() => null).finally(() => clearTimeout(to));
+    }
+    if (!r || !r.ok) throw new Error("Envoi interrompu" + (r ? " (" + r.status + ")" : " : réseau"));
     if (r.status === 200 || r.status === 201) res = await r.json();
     onPart && onPart((i + part.size) / blob.size);
   }
@@ -351,8 +356,15 @@ async function showCR() {
   await renderPhotos();
 }
 async function renderPhotos() {
-  const ps = (await photosOf(cur.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
-  $("#ph-n").textContent = ps.length;
+  const everything = (await photosOf(cur.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
+  const ps = everything.filter(p => !isVid(p)), vs = everything.filter(isVid);
+  $("#ph-n").textContent = ps.length; $("#vid-n").textContent = vs.length;
+  const roV = cur.status === "envoye";
+  $("#videos").innerHTML = vs.map((v, i) => `<div class="ph vid" data-p="${esc(v.id)}">${v.thumb ? `<img src="${v.thumb}" alt="Vidéo ${i + 1}" data-play>` : `<div class="vph" data-play>▶</div>`}
+    <div class="meta"><b>Vidéo ${i + 1}</b> · ${esc(fmtDur(v.duration))} · ${esc(fmtSize(v.size))}<br>${esc(fmtDT(new Date(v.takenAt)))}<br>${v.lat != null ? `${v.lat.toFixed(6)}, ${v.lon.toFixed(6)} <span class="mut">(à l'ajout)</span>` : `<span style="color:var(--red)">GPS non disponible</span>`}</div>
+    <textarea data-note placeholder="Note de la vidéo" ${roV ? "disabled" : ""}>${esc(v.note)}</textarea>
+    ${roV ? "" : `<div class="row"><span class="mut"></span><button class="x" data-del>Supprimer</button></div>`}</div>`).join("")
+    + (roV ? "" : `<button class="shot gal" id="b-vid"><span>▶</span>Vidéo de la galerie</button>`);
   const ro = cur.status === "envoye";
   $("#photos").innerHTML = ps.map((p, i) => `<div class="ph" data-p="${esc(p.id)}"><img src="${p.thumb}" alt="Photo ${i + 1}" data-zoom>
     <div class="meta"><b>N° ${i + 1}</b> · ${esc(fmtDT(new Date(p.takenAt)))}${p.source === "galerie" ? ` · <span style="color:var(--warn)">galerie</span>` : ""}<br>${p.lat != null ? `${p.lat.toFixed(6)}, ${p.lon.toFixed(6)}${p.acc ? ` ±${Math.round(p.acc)} m` : ""}` : `<span style="color:var(--red)">GPS non disponible</span>`}</div>
@@ -531,21 +543,71 @@ async function importFiles(files) {
   else toast(`${n} photo(s) ajoutée(s)${noGps ? ` · ${noGps} sans position GPS` : ""}`, 4000);
 }
 
+
+/* ---------- vidéos importées depuis la galerie ---------- */
+const isVid = p => p.kind === "video";
+const MAX_VIDEO = 300 * 1048576;
+const fmtDur = s => s && isFinite(s) ? `${Math.floor(s / 60)} min ${pad(Math.round(s % 60))} s` : "";
+function videoPoster(blob) {
+  return withTimeout(new Promise((res, rej) => {
+    const v = document.createElement("video"), u = URL.createObjectURL(blob);
+    v.muted = true; v.playsInline = true; v.setAttribute("playsinline", ""); v.preload = "auto"; v.src = u;
+    v.onloadedmetadata = () => { try { v.currentTime = Math.min(0.5, (v.duration || 1) / 2); } catch {} };
+    v.onseeked = () => {
+      try {
+        const k = 480 / Math.max(v.videoWidth || 480, v.videoHeight || 270), c = document.createElement("canvas");
+        c.width = Math.round((v.videoWidth || 480) * k); c.height = Math.round((v.videoHeight || 270) * k);
+        c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+        res({ thumb: c.toDataURL("image/jpeg", .7), duration: v.duration, w: v.videoWidth, h: v.videoHeight });
+      } catch (e) { res({ thumb: null, duration: v.duration }); }
+      URL.revokeObjectURL(u);
+    };
+    v.onerror = () => { URL.revokeObjectURL(u); rej(new Error("vidéo illisible")); };
+    v.load();
+  }), 10000, "aperçu").catch(() => ({ thumb: null, duration: null }));
+}
+async function importVideos(files) {
+  if (!files.length) return;
+  toast(`Ajout de ${files.length} vidéo(s)…`, 8000);
+  const here = await hereNow(); let n = 0; const errs = [];
+  for (const f of files) {
+    try {
+      if (f.size > MAX_VIDEO) throw new Error(`trop lourde (${fmtSize(f.size)}, maximum ${fmtSize(MAX_VIDEO)}) : raccourcissez-la`);
+      const meta = await videoPoster(f);
+      const data = await f.arrayBuffer();
+      const taken = f.lastModified ? new Date(f.lastModified) : new Date();
+      const ext = (String(f.name).match(/\.([a-z0-9]{2,4})$/i) || [, /quicktime/.test(f.type) ? "mov" : "mp4"])[1].toLowerCase();
+      await put("photos", { id: uid(), crId: cur.id, kind: "video", data, type: f.type || "video/mp4", ext, size: f.size, name: f.name || "video",
+        thumb: meta.thumb, duration: meta.duration, takenAt: isoLocal(taken), dateSource: "fichier",
+        lat: here ? here.lat : null, lon: here ? here.lon : null, acc: here ? here.acc : null, alt: here && here.alt != null ? here.alt : null,
+        gpsSource: here ? "ajout" : null, source: "galerie", note: "", importedAt: isoLocal(new Date()) });
+      n++;
+    } catch (e) { errs.push(`${f.name || "vidéo"} : ${e && e.message || e}`); }
+  }
+  await saveCur(); renderPhotos();
+  if (errs.length) dialog(`<h3>${n} vidéo(s) ajoutée(s), ${errs.length} en échec</h3><p style="font-size:14px;overflow-wrap:anywhere">${errs.slice(0, 5).map(esc).join("<br>")}</p><div class="acts"><button class="btn red" data-close>OK</button></div>`);
+  else toast(`${n} vidéo(s) ajoutée(s)${here ? "" : " · sans position GPS"}`, 4000);
+}
+
 /* ---------- PDF du compte rendu ---------- */
 const loadImg = src => new Promise((r, j) => { const i = new Image(); i.onload = () => r(i); i.onerror = j; i.src = src; });
-async function buildPDF(cr, ps) {
+async function buildPDF(cr, ps, vs = [], vNames = []) {
   const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit: "mm", format: "a4" }); const W = 210, M = 14; let y = 0;
   const head = () => { doc.setFillColor(228, 0, 43); doc.rect(0, 0, W, 4, "F"); y = 16; };
   const txt = (s, size = 10, bold = false, color = [14, 14, 14]) => { doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); doc.setTextColor(...color); const ls = doc.splitTextToSize(String(s || "—"), W - 2 * M); ls.forEach(l => { if (y > 282) { doc.addPage(); head(); } doc.text(l, M, y); y += size * .45; }); y += 1.5; };
   head();
   txt("COMPTE RENDU DE PIQUETAGE", 9, true, [228, 0, 43]); y += 3; txt(cr.dossier.name, 18, true); y += 1;
   txt(`Piqueteur : ${cr.author}     Début : ${fmtDT(new Date(cr.createdAt))}     Envoi : ${fmtDT(new Date())}`, 9, false, [90, 90, 90]);
-  txt(`Photos : ${ps.length}`, 9, false, [90, 90, 90]); y += 3;
+  txt(`Photos : ${ps.length}${vs.length ? `     Vidéos : ${vs.length}` : ""}`, 9, false, [90, 90, 90]); y += 3;
   if (cr.itv) { const v = cr.itv; txt("Intervention", 12, true); txt([`Rendez-vous : ${v.rdv}${v.date ? " le " + dayLabel(v.date) : ""}${v.code ? "   ·   " + v.code : ""}`, (v.suivi || v.piqueteur) && `Suivi du dossier : ${v.suivi || v.piqueteur}`, `Adresse : ${v.adresse}${v.lat != null ? ` (${v.lat}, ${v.lon})` : ""}`, v.client && `Client (planning) : ${fmtTel(v.client)}`, v.commentaire && `Consigne : ${v.commentaire}`].filter(Boolean).join("\n"), 10); y += 3; }
   txt("Commentaire détaillé", 12, true); txt(cr.comment || "Aucun commentaire.", 10); y += 3;
   txt("Contact client", 12, true);
   const c = cr.contact;
   txt(c.ok ? [c.nom && `Nom : ${c.nom}${c.qual ? " (" + c.qual + ")" : ""}`, c.tel && `Téléphone : ${c.tel}`, c.mail && `E-mail : ${c.mail}`, c.note && `Remarque : ${c.note}`].filter(Boolean).join("\n") || "Récupéré (détails non saisis)" : "Contact client non récupéré.", 10);
+  if (vs.length) {
+    y += 3; txt("Vidéos (fichiers à part dans le même dossier SharePoint)", 12, true);
+    vs.forEach((v, i) => { txt(`Vidéo ${i + 1} · ${vNames[i] || v.name} · ${fmtDT(new Date(v.takenAt))} · ${fmtDur(v.duration)} · ${fmtSize(v.size)} · ${v.lat != null ? `GPS à l'ajout ${v.lat.toFixed(6)}, ${v.lon.toFixed(6)}` : "GPS non disponible"}`, 9, true); if (v.note) txt(v.note, 10); });
+  }
   for (let i = 0; i < ps.length; i++) {
     const p = ps[i];
     if (i % 2 === 0) { doc.addPage(); head(); }
@@ -599,9 +661,9 @@ async function listDocs() {
 
 /* ---------- envoi au dossier SharePoint ---------- */
 let sending = false;
-function check(cr, ps) {
+function check(cr, ps, vs = []) {
   const e = [];
-  if (!ps.length) e.push("Ajoutez au moins une photo.");
+  if (!ps.length && !vs.length) e.push("Ajoutez au moins une photo.");
   if (!cr.comment.trim()) e.push("Le commentaire détaillé est vide.");
   if (cr.contact.ok && !cr.contact.nom.trim() && !cr.contact.tel.trim()) e.push("Contact coché : indiquez au moins un nom ou un téléphone.");
   return e;
@@ -626,11 +688,12 @@ async function resolveDossier(cr, create = true) {
   cr.dossier.id = (await childFolder(root.id, safeName(cr.dossier.name), "fail", D)).id;
 }
 async function sendCR(cr, prog) {
-  const ps = (await photosOf(cr.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
+  const ev = (await photosOf(cr.id)).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
+  const ps = ev.filter(p => !isVid(p)), vs = ev.filter(isVid);
   const ref = safeName(cr.dossier.name.split("·")[0]), d0 = new Date(cr.createdAt), base = `${ref}_${stamp(d0)}`;
-  const steps = ps.length + 3; let done = 0; const say = t => prog && prog(done / steps, t); const step = t => { done++; say(t); };
-  if (DEMO()) { const pdf = await buildPDF(cr, ps);
-    for (const p of ps) { await sleep(250); step(); }
+  const steps = ps.length + vs.length + 3; let done = 0; const say = t => prog && prog(done / steps, t); const step = t => { done++; say(t); };
+  if (DEMO()) { const pdf = await buildPDF(cr, ps, vs);
+    for (const p of ev) { await sleep(250); step(); }
     cr.lastPdf = pdf; step(); step();
     cr.status = "envoye"; cr.sentAt = Date.now(); cr.remote = { demo: true }; await put("crs", cr); return pdf;
   }
@@ -646,10 +709,17 @@ async function sendCR(cr, prog) {
     if (!cr.uploaded[p.id]) { const r = await uploadFile(cr.remote.id, `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, p.blob, null, cr.remote.driveId); cr.uploaded[p.id] = r && r.id; await put("crs", cr); }
     step();
   }
+  const vNames = vs.map((v, i) => `${ref}_V${pad(i + 1)}_${stamp(new Date(v.takenAt))}.${v.ext || "mp4"}`);
+  for (let i = 0; i < vs.length; i++) {
+    const v = vs[i], lab = `Envoi de la vidéo ${i + 1} sur ${vs.length}`; say(lab + "…");
+    if (!cr.uploaded[v.id]) { const r = await uploadFile(cr.remote.id, vNames[i], v.blob, f => say(`${lab} : ${Math.round(f * 100)} %`), cr.remote.driveId); cr.uploaded[v.id] = r && r.id; await put("crs", cr); }
+    step();
+  }
   say("Création du PDF…");
-  const pdf = await buildPDF(cr, ps); step("Envoi du PDF…");
+  const pdf = await buildPDF(cr, ps, vs, vNames); step("Envoi du PDF…");
   const data = { dossier: cr.dossier.name, intervention: cr.itv, piqueteur: cr.author, debut: cr.createdAt, envoi: isoLocal(new Date()), commentaire: cr.comment, contact_client: cr.contact,
-    photos: ps.map((p, i) => ({ numero: i + 1, fichier: `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, horodatage: p.takenAt, latitude: p.lat, longitude: p.lon, precision_m: p.acc, altitude_m: p.alt, note: p.note, source: p.source || "appli", source_gps: p.gpsSource || (p.lat != null ? "appli" : null), source_date: p.dateSource || "appli" })) };
+    photos: ps.map((p, i) => ({ numero: i + 1, fichier: `${ref}_P${pad(i + 1)}_${stamp(new Date(p.takenAt))}.jpg`, horodatage: p.takenAt, latitude: p.lat, longitude: p.lon, precision_m: p.acc, altitude_m: p.alt, note: p.note, source: p.source || "appli", source_gps: p.gpsSource || (p.lat != null ? "appli" : null), source_date: p.dateSource || "appli" })),
+    videos: vs.map((v, i) => ({ numero: i + 1, fichier: vNames[i], nom_origine: v.name, date_fichier: v.takenAt, duree_s: v.duration ? Math.round(v.duration) : null, taille_octets: v.size, latitude: v.lat, longitude: v.lon, source_gps: v.gpsSource, note: v.note })) };
   await uploadFile(cr.remote.id, `CR_${base}.json`, new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }), null, cr.remote.driveId);
   await uploadFile(cr.remote.id, `CR_${base}.pdf`, pdf, null, cr.remote.driveId); step("Terminé");
   cr.status = "envoye"; cr.sentAt = Date.now(); cr.error = null; await put("crs", cr);
@@ -657,7 +727,7 @@ async function sendCR(cr, prog) {
 }
 async function sendFlow() {
   await saveCur();
-  const ps = await photosOf(cur.id), errs = check(cur, ps);
+  const all_ = await photosOf(cur.id), ps = all_.filter(p => !isVid(p)), errs = check(cur, ps, all_.filter(isVid));
   if (errs.length) return dialog(`<h3>Avant d'envoyer</h3>${errs.map(e => `<p>• ${esc(e)}</p>`).join("")}<div class="acts"><button class="btn red" data-close>Compléter</button>${ps.length ? `<button class="btn ghost" data-force>Envoyer quand même</button>` : ""}</div>`, a => a === "force" && doSend());
   doSend();
 }
@@ -743,7 +813,7 @@ document.addEventListener("input", e => { if (e.target.id === "m-ref") window.__
 
 $("#b-back").onclick = async () => { await saveCur(); view("v-home"); };
 $("#b-more").onclick = () => dialog(`<h3>${esc(cur.dossier.name)}</h3><div class="acts"><button class="btn ghost" data-act="pdf">Aperçu du PDF</button>${cur.status === "envoye" ? `<button class="btn ghost" data-act="again">Nouveau CR sur ce dossier</button>` : ""}<button class="btn ghost" data-act="del" style="color:var(--red)">Supprimer ce CR du téléphone</button><button class="btn ghost" data-close>Fermer</button></div>`, async a => {
-  if (a === "pdf") { const ps = (await photosOf(cur.id)).sort((x, y) => x.takenAt.localeCompare(y.takenAt)); toast("Création du PDF…"); const u = URL.createObjectURL(await buildPDF(cur, ps)); dialog(`<h3>PDF prêt</h3><div class="acts"><a class="btn red" href="${u}" target="_blank" download="CR_${esc(safeName(cur.dossier.name))}.pdf">Ouvrir le PDF</a><button class="btn ghost" data-close>Fermer</button></div>`); }
+  if (a === "pdf") { const ev = (await photosOf(cur.id)).sort((x, y) => x.takenAt.localeCompare(y.takenAt)); toast("Création du PDF…"); const u = URL.createObjectURL(await buildPDF(cur, ev.filter(p => !isVid(p)), ev.filter(isVid))); dialog(`<h3>PDF prêt</h3><div class="acts"><a class="btn red" href="${u}" target="_blank" download="CR_${esc(safeName(cur.dossier.name))}.pdf">Ouvrir le PDF</a><button class="btn ghost" data-close>Fermer</button></div>`); }
   if (a === "again") { cur = newCR(cur.dossier, cur.itv); await put("crs", cur); showCR(); }
   if (a === "del") dialog(`<h3>Supprimer ce CR ?</h3><p>Le CR et ses photos seront effacés de ce téléphone${cur.status === "envoye" ? " (la copie SharePoint reste)" : " et n'ont pas été envoyés : ils seront perdus"}.</p><div class="acts"><button class="btn red" data-act="yes">Supprimer</button><button class="btn ghost" data-close>Annuler</button></div>`, async b => {
     if (b !== "yes") return; for (const p of await photosOf(cur.id)) await del("photos", p.id); await del("crs", cur.id); cur = null; view("v-home"); });
@@ -764,13 +834,24 @@ $("#photos").addEventListener("input", e => {
   if (!e.target.hasAttribute("data-note")) return; const id = e.target.closest("[data-p]").dataset.p, v = e.target.value;
   clearTimeout(noteT[id]); noteT[id] = setTimeout(async () => { const p = await getPhoto(id); if (p) { p.note = v; await savePhoto(p); saveCur(); } }, 400);
 });
-$("#zoom").onclick = () => { URL.revokeObjectURL($("#zoom-img").src); $("#zoom").classList.remove("on"); };
+$("#zoom").onclick = e => { const vEl = $("#zoom-vid"); if (e.target === vEl) return; vEl.pause(); if (vEl.src) URL.revokeObjectURL(vEl.src); vEl.removeAttribute("src"); vEl.hidden = true; $("#zoom-img").hidden = false; URL.revokeObjectURL($("#zoom-img").src); $("#zoom").classList.remove("on"); };
 $("#b-shot2").onclick = openCam;
 $("#b-docs").onclick = openDocs;
 $("#b-docsback").onclick = () => { if (docStack.length > 1) { docStack.pop(); listDocs(); } else view("v-cr"); };
 $("#docs").addEventListener("click", e => { const li = e.target.closest("[data-folder]"); if (li) { docStack.push({ id: li.dataset.folder, name: li.dataset.name, driveId: docStack[0].driveId }); listDocs(); } });
 $("#docs-path").addEventListener("click", e => { const b = e.target.closest("[data-up]"); if (b) { docStack = docStack.slice(0, +b.dataset.up + 1); listDocs(); } });
 $("#gal-in").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; importFiles(f); });
+$("#vid-in").addEventListener("change", e => { const f = [...e.target.files]; e.target.value = ""; importVideos(f); });
+$("#videos").addEventListener("click", async e => {
+  if (e.target.closest("#b-vid")) return $("#vid-in").click();
+  const card = e.target.closest("[data-p]"); if (!card) return;
+  if (e.target.closest("[data-play]")) { const v = await getPhoto(card.dataset.p); const el = $("#zoom-vid"); el.src = URL.createObjectURL(v.blob); el.hidden = false; $("#zoom-img").hidden = true; $("#zoom").classList.add("on"); el.play().catch(() => {}); }
+  if (e.target.hasAttribute("data-del")) dialog(`<h3>Supprimer cette vidéo ?</h3><div class="acts"><button class="btn red" data-act="yes">Supprimer</button><button class="btn ghost" data-close>Annuler</button></div>`, async a => { if (a === "yes") { await del("photos", card.dataset.p); saveCur(); renderPhotos(); } });
+});
+$("#videos").addEventListener("input", e => {
+  if (!e.target.hasAttribute("data-note")) return; const id = e.target.closest("[data-p]").dataset.p, v = e.target.value;
+  clearTimeout(noteT[id]); noteT[id] = setTimeout(async () => { const p = await getPhoto(id); if (p) { p.note = v; await savePhoto(p); saveCur(); } }, 400);
+});
 $("#b-send").onclick = sendFlow;
 $("#b-camclose").onclick = closeCam;
 $("#b-shutter").onclick = capture;
