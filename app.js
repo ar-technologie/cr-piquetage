@@ -938,6 +938,12 @@ async function showSettings() {
 
 /* ---------- événements ---------- */
 $("#b-settings").onclick = showSettings;
+{ const T = { auto: ["◐", "automatique (comme le téléphone)"], light: ["☀", "clair"], dark: ["🌙", "sombre"] };
+  let th = "auto"; try { th = localStorage.getItem("crp.theme") || "auto"; } catch {}
+  const applyTheme = (say) => { const r = document.documentElement; if (th === "auto") delete r.dataset.theme; else r.dataset.theme = th;
+    const b = $("#b-theme"); b.textContent = T[th][0]; b.setAttribute("aria-label", "Mode d'affichage : " + T[th][1]); if (say) toast("Mode " + T[th][1]); };
+  applyTheme(false);
+  $("#b-theme").onclick = () => { th = { auto: "light", light: "dark", dark: "auto" }[th]; try { localStorage.setItem("crp.theme", th); } catch {} applyTheme(true); }; }
 $("#b-setback").onclick = () => view("v-home");
 $("#b-login").onclick = login;
 $("#b-logout").onclick = () => { if (pca && account) pca.logoutRedirect({ account }); };
