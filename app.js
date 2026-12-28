@@ -220,8 +220,12 @@ function label(t, html) {
 function parsePlanning(src) {
   const html = /<(table|div|td|p|br|span|a)\b/i.test(src), tk = tokens(src, html);
   const full = ascii(tk.map(x => x.t).join(" ")).toLowerCase();
-  const m = full.match(/(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+(\d{1,2})(?:er)?\s+([a-z]+)\s+(\d{4})/);
-  const date = m && MOIS[m[2]] != null ? `${m[3]}-${pad(MOIS[m[2]] + 1)}-${pad(m[1])}` : null;
+  const DRE = /(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+(\d{1,2})(?:er)?\s+([a-z]+)\s+(\d{4})/;
+  const toD = m => m && MOIS[m[2]] != null ? `${m[3]}-${pad(MOIS[m[2]] + 1)}-${pad(m[1])}` : null;
+  // Date du planning : celle qui suit le titre « planning des interventions », jamais celle d'un en-tête de transfert (« Envoyé : … »).
+  const hp = full.lastIndexOf("planning des interventions");
+  let date = hp >= 0 ? toD(full.slice(hp, hp + 160).match(DRE)) : null;
+  if (!date) { const clean = full.replace(/(envoye|sent|date|le)\s*:?\s*(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+\d{1,2}(?:er)?\s+[a-z]+\s+\d{4}[^a-z]{0,12}/g, " "); date = toD(clean.match(DRE)); }
   const items = []; let it = null, key = null, depart = [], inDepart = false;
   for (let i = 0; i < tk.length; i++) {
     const x = tk[i], t = x.t, r = !x.href && t.match(REF);
@@ -290,7 +294,9 @@ async function fetchPlannings() {
     if (!p.items.length && /planning des interventions/i.test(subj + " " + html.slice(0, 20000).replace(/<[^>]+>/g, " "))) { try { const t = await graph(`/me/messages/${msg.id}?$select=body`, { headers: { Prefer: 'outlook.body-content-type="text"' } }); p = parsePlanning((t.body && t.body.content) || ""); } catch {} }
     p.items = p.items.filter(i => i.adresse || i.rdv || i.dossierUrl);
     if (!p.items.length) continue;
-    if (!p.date) p.date = dateFromText(subj) || (() => { const d = new Date(msg.receivedDateTime); d.setDate(d.getDate() + 1); return ymd(d); })();
+    // Sans date lisible : objet du mail, sinon reçu avant midi = planning du jour même, après midi = planning du lendemain.
+    if (!p.date) p.date = dateFromText(subj) || (() => { const d = new Date(msg.receivedDateTime); if (d.getHours() >= 12) d.setDate(d.getDate() + 1); return ymd(d); })();
+    p.dateSure = !!p.date;
     const from = ((msg.from && msg.from.emailAddress && msg.from.emailAddress.address) || "").toLowerCase(), cur = res[p.date];
     if (!cur) res[p.date] = { ...p, received: msg.receivedDateTime, source: "mail", senders: [from] };
     else if (!cur.senders.includes(from)) {
@@ -964,7 +970,10 @@ $("#b-planref").onclick = () => DEMO() ? toast("Mode démo : planning d'exemple"
 $("#b-paste").onclick = () => dialog(`<h3>Coller le planning</h3><p class="mut">Ouvrez le mail « Planning des interventions », sélectionnez tout son contenu, copiez-le, puis collez-le ici.</p><div id="paste" contenteditable="true" style="min-height:140px;max-height:40dvh;overflow:auto;border:1.5px solid var(--line);border-radius:6px;padding:10px;font-size:14px"></div><div class="acts"><button class="btn red" data-act="ok">Importer</button><button class="btn ghost" data-close>Annuler</button></div>`, a => {
   if (a !== "ok") return; const p = parsePlanning(window.__paste || "");
   if (!p.items.length) return toast("Aucune intervention reconnue dans le texte collé", 4000);
-  p.date = p.date || todayStr(); plannings[p.date] = { ...p, source: "collé" }; dayShown = p.date; savePlannings(); renderDay(); toast(`${p.items.length} interventions importées`); });
+  const save = d => { p.date = d; plannings[d] = { ...p, source: "collé" }; dayShown = d; savePlannings(); renderDay(); toast(`${p.items.length} interventions importées pour ${dayLabel(d).toLowerCase()}`, 3500); };
+  if (p.date) return save(p.date);
+  const tm = new Date(); tm.setDate(tm.getDate() + 1);
+  setTimeout(() => dialog(`<h3>Pour quel jour ?</h3><p>La date du planning n'a pas été trouvée dans le texte collé.</p><div class="acts"><button class="btn red" data-act="${todayStr()}">Aujourd'hui · ${esc(dayLabel(todayStr()))}</button><button class="btn ghost" data-act="${ymd(tm)}">Demain · ${esc(dayLabel(ymd(tm)))}</button><button class="btn ghost" data-close>Annuler</button></div>`, d => { if (/^\d{4}-\d{2}-\d{2}$/.test(d)) save(d); }), 50); });
 document.addEventListener("input", e => { if (e.target.id === "paste") window.__paste = e.target.innerHTML; });
 $("#b-manual").onclick = () => { window.__mref = ""; dialog(`<h3>Dossier absent de la liste</h3><label for="m-ref">Référence du dossier</label><input id="m-ref" placeholder="ex : FI-2026-0450 · Commune · Rue"><p class="mut">S'il n'existe pas, il sera créé à l'envoi dans le dossier où sont rangées les références du même type.</p><div class="acts"><button class="btn red" data-act="ok">Commencer le CR</button><button class="btn ghost" data-close>Annuler</button></div>`, a => {
   if (a !== "ok") return; const n = (window.__mref || "").trim(); if (!n) return toast("Indiquez une référence");
