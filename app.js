@@ -180,6 +180,7 @@ async function loadDossiers(force) {
 }
 function renderDossiers() {
   const q = ascii($("#q").value).toLowerCase().trim(), qn = normRef(q);
+  if (q.length < 2) { $("#dossiers").innerHTML = `<li class="empty">${dossiers.length ? `Tapez une référence ou un nom pour chercher parmi ${dossiers.length} dossiers.` : account ? "Aucun dossier chargé. Actualisez avec du réseau." : "Connectez-vous pour voir les dossiers."}</li>`; return; }
   const list = dossiers.filter(d => !q || ascii(d.name).toLowerCase().includes(q) || (qn.length >= 3 && normRef(d.name).includes(qn)) || ascii(d.root || "").toLowerCase().includes(q)).sort((a, b) => (b.modified || "").localeCompare(a.modified || ""));
   $("#dossiers").innerHTML = list.length ? list.slice(0, 200).map(d => `<li data-d="${esc(d.id)}"><span class="n">${esc(d.name)}${d.root ? `<br><span class="mut">${esc(d.root)}</span>` : ""}</span><span class="d">${d.modified ? esc(fmtDate(new Date(d.modified))) : ""}</span></li>`).join("")
     : `<li class="empty">${dossiers.length ? "Aucun dossier ne correspond." : (account ? "Aucun dossier chargé. Actualisez avec du réseau." : "Connectez-vous pour voir les dossiers.")}</li>`;
@@ -267,13 +268,35 @@ const DEMO_PLANNING = () => ({ date: todayStr(), depart: "15 Rue des Dunes, 4011
   { num: 6, ref: "AGN601405", code: "SJ 9i", suivi: "ILEF", rdv: "16:30", adresse: "1714 RTE LAMARQUE à CASTELCULIER", client: "0600000005", commentaire: "", dossierUrl: null }] });
 
 let plannings = {}, dayShown = null;
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+function dateFromText(t) {
+  const a = ascii(t).toLowerCase();
+  let m = a.match(/(\d{1,2})(?:er)?\s+([a-z]+)\s+(\d{4})/); if (m && MOIS[m[2]] != null) return `${m[3]}-${pad(MOIS[m[2]] + 1)}-${pad(m[1])}`;
+  m = a.match(/(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/); if (m) return `${m[3].length === 2 ? "20" + m[3] : m[3]}-${pad(m[2])}-${pad(m[1])}`;
+  return null;
+}
 async function fetchPlannings() {
-  const q = encodeURIComponent(`"${CFG.planningSearch || "PLANNING DES INTERVENTIONS"}"`);
-  const r = await graph(`/me/messages?$search=${q}&$top=20&$select=id,subject,receivedDateTime,body`);
-  const res = {};
-  for (const msg of r.value.sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime))) {
-    const p = parsePlanning(msg.body.content || ""); if (!p.date || !p.items.length || res[p.date]) continue;
-    res[p.date] = { ...p, received: msg.receivedDateTime, source: "mail" };
+  const terms = [...new Set([CFG.planningSearch || "PLANNING DES INTERVENTIONS", "PLANNING DES INTERVENTIONS", "planning"])], seen = new Map();
+  for (const t of terms) {
+    try { const r = await graph(`/me/messages?$search=${encodeURIComponent('"' + t + '"')}&$top=50&$select=id,subject,receivedDateTime,from,body`); for (const m of r.value) seen.set(m.id, m); }
+    catch (e) { console.warn("recherche planning", t, e); }
+  }
+  const lim = Date.now() - 10 * 864e5, res = {};
+  const msgs = [...seen.values()].filter(m => Date.parse(m.receivedDateTime) > lim).sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
+  for (const msg of msgs) {
+    const subj = msg.subject || "", html = (msg.body && msg.body.content) || "";
+    if (!/planning/i.test(subj + " " + html.slice(0, 20000).replace(/<[^>]+>/g, " "))) continue;
+    let p = parsePlanning(html);
+    if (!p.items.length && /planning des interventions/i.test(subj + " " + html.slice(0, 20000).replace(/<[^>]+>/g, " "))) { try { const t = await graph(`/me/messages/${msg.id}?$select=body`, { headers: { Prefer: 'outlook.body-content-type="text"' } }); p = parsePlanning((t.body && t.body.content) || ""); } catch {} }
+    p.items = p.items.filter(i => i.adresse || i.rdv || i.dossierUrl);
+    if (!p.items.length) continue;
+    if (!p.date) p.date = dateFromText(subj) || (() => { const d = new Date(msg.receivedDateTime); d.setDate(d.getDate() + 1); return ymd(d); })();
+    const from = ((msg.from && msg.from.emailAddress && msg.from.emailAddress.address) || "").toLowerCase(), cur = res[p.date];
+    if (!cur) res[p.date] = { ...p, received: msg.receivedDateTime, source: "mail", senders: [from] };
+    else if (!cur.senders.includes(from)) {
+      for (const it of p.items) if (!cur.items.some(x => normRef(x.ref) === normRef(it.ref))) cur.items.push(it);
+      cur.senders.push(from); if (!cur.depart && p.depart) cur.depart = p.depart;
+    }
   }
   return res;
 }
@@ -296,12 +319,13 @@ const mapsDest = it => it.lat != null ? `${it.lat},${it.lon}` : it.adresse;
 const mapsLink = it => `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(mapsDest(it))}&travelmode=driving`;
 const fmtTel = t => String(t || "").replace(/^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/, "$1 $2 $3 $4 $5");
 async function renderDay() {
-  const days = Object.keys(plannings).filter(d => d >= todayStr()).sort(), t = todayStr();
-  if (!dayShown || !plannings[dayShown]) dayShown = days[0] || null;
-  $("#day-chips").innerHTML = days.map(d => `<button class="chip${d === dayShown ? " on" : ""}" data-day="${d}">${d === t ? "Aujourd'hui" : esc(dayLabel(d).split(" ").slice(0, 2).join(" "))}</button>`).join("");
-  const p = plannings[dayShown];
-  $("#day-title").textContent = p ? dayLabel(dayShown) : "Ma journée";
-  if (!p) { $("#itv").innerHTML = `<li class="empty">${account ? "Aucun planning reçu pour aujourd'hui ou demain." : "Connectez-vous pour récupérer le planning envoyé par mail."}</li>`; $("#route").hidden = true; return; }
+  const t = new Date(), shift = n => { const d = new Date(t); d.setDate(d.getDate() + n); return ymd(d); };
+  const days = [[shift(-1), "Hier"], [shift(0), "Aujourd'hui"], [shift(1), "Demain"]];
+  if (!days.some(([d]) => d === dayShown)) dayShown = days[1][0];
+  $("#day-chips").innerHTML = days.map(([d, l]) => { const n = plannings[d] ? plannings[d].items.length : 0; return `<button class="chip${d === dayShown ? " on" : ""}" data-day="${d}">${l} <span class="cn">${n || "–"}</span></button>`; }).join("");
+  const p = plannings[dayShown], lab = days.find(([d]) => d === dayShown)[1];
+  $("#day-title").textContent = dayLabel(dayShown);
+  if (!p) { $("#itv").innerHTML = `<li class="empty">${account || DEMO() ? `Aucun planning reçu pour ${lab === "Aujourd'hui" ? "aujourd'hui" : lab.toLowerCase()}. Touchez « Actualiser » après réception du mail.` : "Connectez-vous pour récupérer le planning envoyé par mail."}</li>`; $("#route").hidden = true; return; }
   const list = p.items;
   const crs = await all("crs");
   $("#itv").innerHTML = list.map(it => {
@@ -349,8 +373,7 @@ async function renderHome() {
   const li = c => `<li data-cr="${esc(c.id)}"><span class="num">${counts[c.id] || 0}</span><span class="n">${esc(c.dossier.name)}<br><span class="mut">${c.status === "erreur" ? "⚠ " + esc(c.error || "Erreur d'envoi") : esc(fmtDT(new Date(c.updatedAt)))}</span></span><span class="d">${{ brouillon: "Brouillon", a_envoyer: "En attente", erreur: "À renvoyer", envoye: "Envoyé" }[c.status]}</span></li>`;
   const pend = crs.filter(c => c.status === "a_envoyer" || c.status === "erreur");
   $("#pending-sec").hidden = !pend.length; $("#pending-n").textContent = pend.length; $("#pending").innerHTML = pend.map(li).join("");
-  const dr = crs.filter(c => c.status === "brouillon" || c.status === "envoye").slice(0, 15);
-  $("#drafts").innerHTML = dr.length ? dr.map(li).join("") : `<li class="empty">Aucun CR. Choisissez un dossier ci-dessous.</li>`;
+
   renderDossiers(); renderDay();
 }
 
@@ -927,7 +950,7 @@ $("#q").addEventListener("input", renderDossiers);
 $("#b-refresh").onclick = () => DEMO() ? toast("Mode démo") : (account ? loadDossiers(true).then(() => toast("Liste à jour")) : login());
 $("#dossiers").addEventListener("click", e => { const li = e.target.closest("[data-d]"); if (li) openDossier(dossiers.find(d => d.id === li.dataset.d)); });
 const openCrLi = async e => { const li = e.target.closest("[data-cr]"); if (!li) return; cur = await get("crs", li.dataset.cr); showCR(); };
-$("#drafts").addEventListener("click", openCrLi); $("#pending").addEventListener("click", openCrLi);
+$("#pending").addEventListener("click", openCrLi);
 $("#b-sendall").onclick = sendQueue;
 $("#day-chips").addEventListener("click", e => { const b = e.target.closest("[data-day]"); if (b) { dayShown = b.dataset.day; renderDay(); } });
 $("#itv").addEventListener("click", e => { const b = e.target.closest("[data-itv]"); if (b) openIntervention(b.dataset.itv); });

@@ -59,6 +59,9 @@ label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 10px}
 .chip{min-height:40px;padding:0 14px;border-radius:99px;border:1.5px solid var(--line);background:var(--bg);font-weight:600;cursor:pointer}
 .chip.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#day-chips{flex-wrap:nowrap}#day-chips{gap:6px}#day-chips .chip{flex:1 1 0;padding:0 4px;white-space:nowrap;font-size:14px}#day-chips .cn{margin-left:3px}
+.chip .cn{display:inline-block;min-width:1.6em;margin-left:4px;padding:0 5px;border-radius:99px;background:var(--soft);color:var(--ink);font-size:13px}
+.chip.on .cn{background:var(--red);color:#fff}
 .itv{list-style:none;margin:0;padding:0}
 .card-i{display:grid;grid-template-columns:4.6em minmax(0,1fr);gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}
 .card-i .tm{font-stretch:112%;font-weight:800;font-size:26px;line-height:1;color:var(--red);padding-top:2px}
@@ -89,12 +92,7 @@ label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
     </div>
 
     <div class="sec">
-      <h2>Mes CR en cours</h2>
-      <ul class="dl" id="drafts"></ul>
-    </div>
-
-    <div class="sec">
-      <h2>Autres dossiers <button class="btn ghost" id="b-refresh" style="min-height:40px;font-size:14px">Actualiser</button></h2>
+      <h2>Chercher un dossier <button class="btn ghost" id="b-refresh" style="min-height:40px;font-size:14px">Actualiser</button></h2>
       <input id="q" type="search" placeholder="Rechercher un n° de dossier, une commune…" autocomplete="off">
       <ul class="dl" id="dossiers"></ul>
       <button class="btn ghost wide" id="b-manual" style="margin-top:12px">Dossier absent de la liste</button>
